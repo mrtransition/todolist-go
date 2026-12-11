@@ -47,6 +47,7 @@ type listItem struct {
 type listOptions struct {
 	Filter   Filter
 	Search   string
+	Tag      string // 只显示带此标签的任务
 	SortMode string
 	Scope    int
 	Today    string // 本地日期 YYYY-MM-DD
@@ -64,18 +65,21 @@ type app struct {
 	completed *ui.Memo[int]        // 已完成数量
 	overdue   *ui.Memo[int]        // 逾期未完成数量
 
-	filter   *ui.Signal[int]    // 筛选段索引
-	scope    *ui.Signal[int]    // 日期范围段索引
-	search   *ui.Signal[string] // 标题搜索词
-	sortMode *ui.Signal[string] // 排序方式
-	draft    *ui.Signal[string] // 新任务输入
-	addError *ui.Signal[string] // 新增校验错误
+	filter    *ui.Signal[int]      // 筛选段索引
+	scope     *ui.Signal[int]      // 日期范围段索引
+	search    *ui.Signal[string]   // 标题搜索词
+	tagFilter *ui.Signal[string]   // 标签筛选（空表示全部）
+	sortMode  *ui.Signal[string]   // 排序方式
+	draft     *ui.Signal[string]   // 新任务输入
+	addError  *ui.Signal[string]   // 新增校验错误
+	knownTags *ui.Signal[[]string] // 已用标签，作为输入建议
 
 	// 新增表单的可选字段。
 	addDueAt    *ui.Signal[time.Time]
 	addDueSet   *ui.Signal[bool]
 	addPriority *ui.Signal[string]
 	addNotes    *ui.Signal[string]
+	addTags     *ui.Signal[[]string]
 
 	// 行内编辑。
 	editing      *ui.Signal[int64] // 正在编辑的任务 ID（-1 表示无）
@@ -85,6 +89,7 @@ type app struct {
 	editDueSet   *ui.Signal[bool]
 	editPriority *ui.Signal[string]
 	editNotes    *ui.Signal[string]
+	editTags     *ui.Signal[[]string]
 
 	askDelete *ui.Signal[bool] // 删除确认弹窗
 	deleteID  *ui.Signal[int64]
@@ -116,13 +121,16 @@ func newApp(store *TaskStore) *app {
 		filter:         ui.NewSignal(0),
 		scope:          ui.NewSignal(0), // 默认今日视图
 		search:         ui.NewSignal(""),
+		tagFilter:      ui.NewSignal(""),
 		sortMode:       ui.NewSignal(sortLabels[0]),
+		knownTags:      ui.NewSignalFunc([]string(nil), nil),
 		draft:          ui.NewSignal(""),
 		addError:       ui.NewSignal(""),
 		addDueAt:       ui.NewSignal(now),
 		addDueSet:      ui.NewSignal(false),
 		addPriority:    ui.NewSignal(priorityLabels[0]),
 		addNotes:       ui.NewSignal(""),
+		addTags:        ui.NewSignalFunc([]string(nil), nil),
 		editing:        ui.NewSignal[int64](-1),
 		editDraft:      ui.NewSignal(""),
 		editError:      ui.NewSignal(""),
@@ -130,6 +138,7 @@ func newApp(store *TaskStore) *app {
 		editDueSet:     ui.NewSignal(false),
 		editPriority:   ui.NewSignal(priorityLabels[0]),
 		editNotes:      ui.NewSignal(""),
+		editTags:       ui.NewSignalFunc([]string(nil), nil),
 		askDelete:      ui.NewSignal(false),
 		deleteID:       ui.NewSignal[int64](-1),
 		askClear:       ui.NewSignal(false),
@@ -137,15 +146,19 @@ func newApp(store *TaskStore) *app {
 		closeToTray:    ui.NewSignal(settingBool(store, settingCloseToTray, defaultCloseToTray)),
 		minimizeToTray: ui.NewSignal(settingBool(store, settingMinimizeToTray, defaultMinimizeToTray)),
 	}
+	if tags, err := store.Tags(context.Background()); err == nil {
+		a.knownTags.Set(tags)
+	}
 	a.shown = ui.NewMemoFunc(func() []listItem {
 		return buildList(a.all.Get(), listOptions{
 			Filter:   filters[a.filter.Get()],
 			Search:   a.search.Get(),
+			Tag:      a.tagFilter.Get(),
 			SortMode: a.sortMode.Get(),
 			Scope:    a.scope.Get(),
 			Today:    todayKey(),
 		})
-	}, func(x, y []listItem) bool { return slices.Equal(x, y) })
+	}, itemsEqual)
 	a.active = ui.NewMemoFunc(func() int {
 		n := 0
 		for _, t := range a.all.Get() {
@@ -179,6 +192,29 @@ func newApp(store *TaskStore) *app {
 
 func intEqual(a, b int) bool { return a == b }
 
+// itemsEqual 比较两行列表内容（Task 含标签切片，不能直接用 ==）。
+func itemsEqual(x, y []listItem) bool {
+	if len(x) != len(y) {
+		return false
+	}
+	for i := range x {
+		a, b := x[i], y[i]
+		if a.Header != b.Header ||
+			a.Task.ID != b.Task.ID ||
+			a.Task.Title != b.Task.Title ||
+			a.Task.Completed != b.Task.Completed ||
+			a.Task.DueOn != b.Task.DueOn ||
+			a.Task.Priority != b.Task.Priority ||
+			a.Task.Notes != b.Task.Notes ||
+			a.Task.CreatedAt != b.Task.CreatedAt ||
+			a.Task.UpdatedAt != b.Task.UpdatedAt ||
+			!slices.Equal(a.Task.Tags, b.Task.Tags) {
+			return false
+		}
+	}
+	return true
+}
+
 // buildList 按选项筛选、搜索、排序并分组任务。
 //
 // 分组顺序：逾期、今天、之后、无日期。今日视图只显示逾期、今天与无日期，
@@ -193,7 +229,10 @@ func buildList(tasks []Task, o listOptions) []listItem {
 		if o.Filter == FilterCompleted && !t.Completed {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(t.Title), q) {
+		if o.Tag != "" && !slices.Contains(t.Tags, o.Tag) {
+			continue
+		}
+		if q != "" && !matchesTask(t, q) {
 			continue
 		}
 		bucket := dueBucket(t.DueOn, o.Today)
@@ -230,6 +269,19 @@ func buildList(tasks []Task, o listOptions) []listItem {
 		}
 	}
 	return out
+}
+
+// matchesTask 报告标题或标签是否包含小写化的查询词 q。
+func matchesTask(t Task, q string) bool {
+	if strings.Contains(strings.ToLower(t.Title), q) {
+		return true
+	}
+	for _, tag := range t.Tags {
+		if strings.Contains(strings.ToLower(tag), q) {
+			return true
+		}
+	}
+	return false
 }
 
 // sortTasks 原地排序：按创建或更新时间倒序，同一时间按 ID 倒序。
@@ -287,6 +339,9 @@ func (a *app) reload() {
 		return
 	}
 	a.all.Set(list)
+	if tags, err := a.store.Tags(context.Background()); err == nil {
+		a.knownTags.Set(tags)
+	}
 }
 
 // view 组装主窗口界面，运行一次。
@@ -383,6 +438,10 @@ func (a *app) addForm() {
 				Label("备注").
 				Style(s.Grow(1), s.MinHeight(32))
 		})
+		ui.TokenField(a.addTags, a.knownTags).
+			Placeholder("标签（回车添加，可留空）").
+			Label("标签").
+			Style(s.MinHeight(32))
 		ui.Show(func() bool { return a.addError.Get() != "" }, func() {
 			ui.Text(func() string { return a.addError.Get() }).Style(dangerText)
 		})
@@ -413,6 +472,16 @@ func (a *app) listArea() {
 			FillEqually().
 			Style(s.Grow(1)).
 			Label("任务筛选")
+	})
+
+	ui.Show(func() bool { return a.tagFilter.Get() != "" }, func() {
+		ui.Row().Style(tagFilterRow).Children(func() {
+			ui.Text(func() string { return "标签：" + a.tagFilter.Get() }).Style(tagFilterText)
+			ui.Spacer()
+			ui.Button("清除筛选").
+				Style(footerButton).
+				OnClick(func() { a.tagFilter.Set("") })
+		})
 	})
 
 	ui.Column().Style(listCard).Children(func() {
@@ -519,6 +588,10 @@ func (a *app) taskRow(it listItem, _ ui.ListRow) {
 					Label("优先级").
 					Style(s.MinWidth(92), s.MaxHeight(32))
 			})
+			ui.TokenField(a.editTags, a.knownTags).
+				Placeholder("标签（回车添加）").
+				Label("标签").
+				Style(s.MinHeight(32))
 			ui.TextArea(a.editNotes).
 				Lines(2, 5).
 				Placeholder("备注").
@@ -555,6 +628,16 @@ func (a *app) taskRow(it listItem, _ ui.ListRow) {
 						}
 					})
 				}
+				if len(t.Tags) > 0 {
+					ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+						for _, tag := range t.Tags {
+							ui.Text("#" + tag).
+								Label("按标签筛选：" + tag).
+								Style(tagChip).
+								OnClick(func() { a.tagFilter.Set(tag) })
+						}
+					})
+				}
 			})
 			ui.Row().Style(s.Gap(2), s.NoShrink(true), s.Align(s.Center)).Children(func() {
 				ui.Button("编辑").
@@ -583,6 +666,7 @@ func (a *app) addTask() {
 		DueOn:    signalDue(a.addDueAt, a.addDueSet),
 		Priority: priorityValue(a.addPriority.Peek()),
 		Notes:    a.addNotes.Get(),
+		Tags:     a.addTags.Peek(),
 	}
 	task, err := a.store.AddTask(context.Background(), in)
 	if err != nil {
@@ -594,6 +678,7 @@ func (a *app) addTask() {
 	a.addNotes.Set("")
 	a.addPriority.Set(priorityLabels[0])
 	a.addDueSet.Set(false)
+	a.addTags.Set(nil)
 	// 与 Web 版一致：停留在「已完成」筛选时切回「全部」，以便看到新任务。
 	if filters[a.filter.Peek()] == FilterCompleted {
 		a.filter.Set(0)
@@ -611,6 +696,7 @@ func (a *app) startEdit(t Task) {
 	a.editDraft.Set(t.Title)
 	a.editNotes.Set(t.Notes)
 	a.editPriority.Set(priorityLabel(t.Priority))
+	a.editTags.Set(slices.Clone(t.Tags))
 	if at, ok := parseDay(t.DueOn); ok {
 		a.editDueAt.Set(at)
 		a.editDueSet.Set(true)
@@ -627,6 +713,7 @@ func (a *app) saveEdit(id int64) {
 		DueOn:    signalDue(a.editDueAt, a.editDueSet),
 		Priority: priorityValue(a.editPriority.Peek()),
 		Notes:    a.editNotes.Get(),
+		Tags:     a.editTags.Peek(),
 	}
 	if _, err := a.store.UpdateTask(context.Background(), id, in); err != nil {
 		a.editError.Set(err.Error())
@@ -738,6 +825,9 @@ func (a *app) emptyText() string {
 	if strings.TrimSpace(a.search.Peek()) != "" {
 		return "没有匹配的任务"
 	}
+	if a.tagFilter.Peek() != "" {
+		return "没有带该标签的任务"
+	}
 	if a.scope.Peek() == 0 {
 		switch filters[a.filter.Peek()] {
 		case FilterActive:
@@ -762,6 +852,9 @@ func (a *app) emptyText() string {
 func (a *app) emptyHint() string {
 	if strings.TrimSpace(a.search.Peek()) != "" {
 		return "换个关键词，或清空搜索框"
+	}
+	if a.tagFilter.Peek() != "" {
+		return "点击上方「清除筛选」查看全部任务"
 	}
 	if a.scope.Peek() == 0 {
 		switch filters[a.filter.Peek()] {
@@ -977,6 +1070,13 @@ var (
 		s.FontSize(12), s.TextColor(s.Palette.TextMuted),
 		s.NoWrap(true), s.MaxLines(1),
 	)
+	tagChip = s.Of(
+		s.FontSize(11), s.TextColor(s.Palette.Accent),
+		s.Padding(1, 4), s.Radius(4), s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+	)
+	tagFilterRow  = s.Of(s.Width(s.Fill), s.Padding(4, 10), s.Background(s.Palette.Surface), s.Radius(6))
+	tagFilterText = s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 
 	// 行内操作做成紧凑的幽灵按钮，避免抢过任务标题的视觉重心。
 	ghostButton = s.Of(

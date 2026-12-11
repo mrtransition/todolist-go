@@ -30,7 +30,7 @@ const backupKeep = 10
 func main() {
 	app := mygo.App
 	app.SetName("SimpleTodolist") // 决定用户数据目录与窗口状态存储。
-	app.SetVersion("2.1.0")
+	app.SetVersion("2.2.0")
 
 	// 单实例：重复启动时唤起已有窗口后退出。
 	if !app.RequestSingleInstanceLock() {

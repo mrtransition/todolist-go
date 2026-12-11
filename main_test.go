@@ -417,6 +417,78 @@ func TestEditTaskDetails(t *testing.T) {
 	}
 }
 
+func TestAddTaskTags(t *testing.T) {
+	a := newTestApp(t)
+	tt := ui.NewTester(a.view, 480, 640)
+
+	if err := tt.Click("新任务标题"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("买牛奶")
+	a.addTags.Set([]string{"工作", "紧急"})
+	if err := tt.Click("添加"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := a.store.List(context.Background(), FilterAll)
+	if len(got) != 1 || !slices.Equal(got[0].Tags, []string{"工作", "紧急"}) {
+		t.Fatalf("标签未写入: %+v", got)
+	}
+	if !tt.HasText("#工作") || !tt.HasText("#紧急") {
+		t.Errorf("列表应显示标签, texts %q", tt.Texts())
+	}
+	// 提交后新增表单的标签应清空。
+	if len(a.addTags.Peek()) != 0 {
+		t.Errorf("提交后标签未清空: %v", a.addTags.Peek())
+	}
+}
+
+func TestEditTaskTags(t *testing.T) {
+	a := newTestApp(t)
+	a.view2(t)
+	tt := ui.NewTester(a.view, 480, 640)
+
+	if err := tt.Click("编辑任务：买牛奶"); err != nil {
+		t.Fatal(err)
+	}
+	a.editTags.Set([]string{"生活"})
+	if err := tt.Click("保存"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := a.store.List(context.Background(), FilterAll)
+	for _, task := range got {
+		if task.Title == "买牛奶" && !slices.Equal(task.Tags, []string{"生活"}) {
+			t.Errorf("编辑标签未保存: %v", task.Tags)
+		}
+	}
+	if !tt.HasText("#生活") {
+		t.Errorf("列表应显示新标签, texts %q", tt.Texts())
+	}
+}
+
+func TestTagFilter(t *testing.T) {
+	a := newTestApp(t)
+	a.view2(t)
+	ctx := context.Background()
+	if _, err := a.store.UpdateTask(ctx, 1, TaskInput{Title: "买牛奶", Tags: []string{"工作"}}); err != nil {
+		t.Fatal(err)
+	}
+	a.reload()
+	tt := ui.NewTester(a.view, 480, 640)
+
+	if err := tt.Click("按标签筛选：工作"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("买牛奶") || tt.HasText("写周报") {
+		t.Errorf("标签筛选应只剩买牛奶, texts %q", tt.Texts())
+	}
+	if err := tt.Click("清除筛选"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("买牛奶") || !tt.HasText("写周报") {
+		t.Errorf("清除筛选后应恢复全部, texts %q", tt.Texts())
+	}
+}
+
 func TestBuildList(t *testing.T) {
 	today := "2026-01-10"
 	tasks := []Task{
@@ -483,6 +555,19 @@ func TestBuildList(t *testing.T) {
 	items = buildList(tasks, listOptions{Filter: FilterAll, Search: "牛奶", SortMode: sortLabels[0], Scope: 1, Today: today})
 	if len(items) != 2 || items[1].Task.Title != "今天买牛奶" {
 		t.Errorf("搜索匹配 = %+v", items)
+	}
+
+	// 标签筛选与按标签搜索。
+	tagged := append([]Task(nil), tasks...)
+	tagged[0].Tags = []string{"工作"}
+	tagged[1].Tags = []string{"生活"}
+	items = buildList(tagged, listOptions{Filter: FilterAll, Tag: "工作", SortMode: sortLabels[0], Scope: 1, Today: today})
+	if len(items) != 2 || items[1].Task.ID != 1 {
+		t.Errorf("标签筛选 = %+v", items)
+	}
+	items = buildList(tagged, listOptions{Filter: FilterAll, Search: "生活", SortMode: sortLabels[0], Scope: 1, Today: today})
+	if len(items) != 2 || items[1].Task.ID != 2 {
+		t.Errorf("按标签搜索 = %+v", items)
 	}
 
 	// 已完成筛选。

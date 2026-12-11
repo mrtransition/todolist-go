@@ -39,14 +39,15 @@ import (
 // 数据仍可互通。DueOn 为本地日期 YYYY-MM-DD，空串表示无截止日期；
 // Priority 取 high、medium、low 或空串；Notes 为自由文本。
 type Task struct {
-	ID        int64  `json:"id"`
-	Title     string `json:"title"`
-	Completed bool   `json:"completed"`
-	DueOn     string `json:"dueOn"`
-	Priority  string `json:"priority"`
-	Notes     string `json:"notes"`
-	CreatedAt string `json:"createdAt"`
-	UpdatedAt string `json:"updatedAt"`
+	ID        int64    `json:"id"`
+	Title     string   `json:"title"`
+	Completed bool     `json:"completed"`
+	DueOn     string   `json:"dueOn"`
+	Priority  string   `json:"priority"`
+	Notes     string   `json:"notes"`
+	Tags      []string `json:"tags"`
+	CreatedAt string   `json:"createdAt"`
+	UpdatedAt string   `json:"updatedAt"`
 }
 
 // 优先级取值。
@@ -56,12 +57,19 @@ const (
 	PriorityLow    = "low"
 )
 
+// maxTags 是单个任务可带的标签数，maxTagLen 是标签的最大字符数。
+const (
+	maxTags   = 10
+	maxTagLen = 20
+)
+
 // TaskInput 是可写入的任务字段。
 type TaskInput struct {
 	Title    string
 	DueOn    string
 	Priority string
 	Notes    string
+	Tags     []string
 }
 
 // Stats 汇总未完成与已完成数量。
@@ -85,8 +93,9 @@ var ErrNotFound = errors.New("任务不存在")
 
 const (
 	// schemaVersion 是当前应用写入 PRAGMA user_version 的版本号。
-	// v1：基础表、索引与触发器；v2：due_on、priority、notes 三个可空列。
-	schemaVersion = 2
+	// v1：基础表、索引与触发器；v2：due_on、priority、notes 三个可空列；
+	// v3：tags 与 task_tags 关联表（不改动 tasks，旧客户端无感）。
+	schemaVersion = 3
 
 	columns = "id, title, completed, due_on, priority, notes, created_at, updated_at"
 	// 与 src/schema.sql 保持一致；Execute 一次只接受一条语句，故拆为多条。
@@ -108,6 +117,17 @@ const (
 	sqlIndexCompleted = `CREATE INDEX IF NOT EXISTS idx_tasks_completed ON tasks(completed)`
 	sqlIndexCreatedAt = `CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC)`
 	sqlIndexDueOn     = `CREATE INDEX IF NOT EXISTS idx_tasks_due_on ON tasks(due_on)`
+	sqlCreateTags     = `CREATE TABLE IF NOT EXISTS tags (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT    NOT NULL UNIQUE
+               CHECK (length(trim(name)) BETWEEN 1 AND 20)
+)`
+	sqlCreateTaskTags = `CREATE TABLE IF NOT EXISTS task_tags (
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    tag_id  INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (task_id, tag_id)
+)`
+	sqlIndexTaskTags  = `CREATE INDEX IF NOT EXISTS idx_task_tags_tag ON task_tags(tag_id)`
 	sqlTriggerUpdated = `CREATE TRIGGER IF NOT EXISTS trg_tasks_updated_at
 AFTER UPDATE ON tasks
 FOR EACH ROW
@@ -139,9 +159,19 @@ func openStore(ctx context.Context, path string) (*TaskStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("启用 WAL 失败: %w", err)
 	}
+	// 让 task_tags 的级联删除生效；应用层删除任务时也会显式清理。
+	if _, err := db.Execute(ctx, "PRAGMA foreign_keys = ON"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("启用外键失败: %w", err)
+	}
 	if err := migrate(ctx, db); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// 旧客户端删任务时不会清理关联表，每次打开顺手回收孤儿关联。
+	if _, err := db.Execute(ctx, "DELETE FROM task_tags WHERE task_id NOT IN (SELECT id FROM tasks)"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("清理标签关联失败: %w", err)
 	}
 	return &TaskStore{db: db, path: path}, nil
 }
@@ -217,6 +247,14 @@ func migrationStatements(ctx context.Context, db *sqlite.DB, version int) ([]sql
 		}
 		stmts = append(stmts, sqlite.Statement{SQL: sqlIndexDueOn})
 		return stmts, nil
+	case 3:
+		// 新表只增不改；顺带清掉旧客户端删任务时留下的孤儿关联。
+		return statements(
+			sqlCreateTags,
+			sqlCreateTaskTags,
+			sqlIndexTaskTags,
+			`DELETE FROM task_tags WHERE task_id NOT IN (SELECT id FROM tasks)`,
+		), nil
 	default:
 		return nil, fmt.Errorf("未知的数据库迁移版本: %d", version)
 	}
@@ -320,6 +358,30 @@ func validateNotes(notes string) (string, error) {
 	return notes, nil
 }
 
+// validateTags 规范化标签：去空白与开头的 #，去重，最多 10 个、每个 20 字符。
+func validateTags(tags []string) ([]string, error) {
+	out := make([]string, 0, len(tags))
+	seen := make(map[string]bool, len(tags))
+	for _, raw := range tags {
+		tag := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "#"))
+		if tag == "" {
+			continue
+		}
+		if utf8.RuneCountInString(tag) > maxTagLen {
+			return nil, fmt.Errorf("标签不能超过 %d 个字符", maxTagLen)
+		}
+		if seen[tag] {
+			continue
+		}
+		seen[tag] = true
+		out = append(out, tag)
+		if len(out) > maxTags {
+			return nil, fmt.Errorf("每个任务最多 %d 个标签", maxTags)
+		}
+	}
+	return out, nil
+}
+
 // validate 校验并规范化全部可写字段。
 func (in TaskInput) validate() (TaskInput, error) {
 	title, err := validateTitle(in.Title)
@@ -338,7 +400,11 @@ func (in TaskInput) validate() (TaskInput, error) {
 	if err != nil {
 		return TaskInput{}, err
 	}
-	return TaskInput{Title: title, DueOn: due, Priority: priority, Notes: notes}, nil
+	tags, err := validateTags(in.Tags)
+	if err != nil {
+		return TaskInput{}, err
+	}
+	return TaskInput{Title: title, DueOn: due, Priority: priority, Notes: notes, Tags: tags}, nil
 }
 
 // List 返回按筛选条件的任务，按创建时间倒序（与需求规格说明书 9.2 一致）。
@@ -367,7 +433,71 @@ func (s *TaskStore) List(ctx context.Context, filter Filter) ([]Task, error) {
 		}
 		tasks = append(tasks, t)
 	}
+	if err := s.attachTags(ctx, tasks); err != nil {
+		return nil, err
+	}
 	return tasks, nil
+}
+
+// attachTags 为列表中的任务补上标签（按名称排序）。
+func (s *TaskStore) attachTags(ctx context.Context, tasks []Task) error {
+	if len(tasks) == 0 {
+		return nil
+	}
+	rows, err := s.db.Query(ctx, `SELECT tt.task_id, t.name
+		FROM task_tags tt JOIN tags t ON t.id = tt.tag_id
+		ORDER BY t.name`)
+	if err != nil {
+		return fmt.Errorf("查询标签失败: %w", err)
+	}
+	at := make(map[int64]int, len(tasks))
+	for i := range tasks {
+		at[tasks[i].ID] = i
+	}
+	for _, v := range rows.Values {
+		if len(v) != 2 {
+			continue
+		}
+		if i, ok := at[asInt64(v[0])]; ok {
+			tasks[i].Tags = append(tasks[i].Tags, asString(v[1]))
+		}
+	}
+	return nil
+}
+
+// Tags 返回已使用的标签名（按名称排序），用于输入建议。
+func (s *TaskStore) Tags(ctx context.Context) ([]string, error) {
+	rows, err := s.db.Query(ctx, `SELECT DISTINCT t.name
+		FROM tags t JOIN task_tags tt ON tt.tag_id = t.id
+		ORDER BY t.name`)
+	if err != nil {
+		return nil, fmt.Errorf("查询标签失败: %w", err)
+	}
+	out := make([]string, 0, len(rows.Values))
+	for _, v := range rows.Values {
+		if len(v) == 1 && asString(v[0]) != "" {
+			out = append(out, asString(v[0]))
+		}
+	}
+	return out, nil
+}
+
+// setTags 用 tags 替换任务的标签关联，标签本身不存在时创建。
+func (s *TaskStore) setTags(ctx context.Context, id int64, tags []string) error {
+	stmts := []sqlite.Statement{{SQL: "DELETE FROM task_tags WHERE task_id = ?", Args: []any{id}}}
+	for _, tag := range tags {
+		stmts = append(stmts,
+			sqlite.Statement{SQL: "INSERT OR IGNORE INTO tags (name) VALUES (?)", Args: []any{tag}},
+			sqlite.Statement{
+				SQL:  "INSERT OR IGNORE INTO task_tags (task_id, tag_id) SELECT ?, id FROM tags WHERE name = ?",
+				Args: []any{id, tag},
+			},
+		)
+	}
+	if _, err := s.db.Transaction(ctx, stmts); err != nil {
+		return fmt.Errorf("保存标签失败: %w", err)
+	}
+	return nil
 }
 
 // Add 新增一条未完成任务，返回新任务。
@@ -386,6 +516,11 @@ func (s *TaskStore) AddTask(ctx context.Context, in TaskInput) (Task, error) {
 		in.Title, in.DueOn, in.Priority, in.Notes)
 	if err != nil {
 		return Task{}, fmt.Errorf("保存任务失败: %w", err)
+	}
+	if err := s.setTags(ctx, res.LastInsertID, in.Tags); err != nil {
+		// 标签写入失败时回滚刚插入的任务，避免留下半条记录。
+		_, _ = s.db.Execute(ctx, "DELETE FROM tasks WHERE id = ?", res.LastInsertID)
+		return Task{}, err
 	}
 	return s.get(ctx, res.LastInsertID)
 }
@@ -406,12 +541,17 @@ func (s *TaskStore) UpdateTask(ctx context.Context, id int64, in TaskInput) (Tas
 	if res.Changes == 0 {
 		return Task{}, ErrNotFound
 	}
+	if err := s.setTags(ctx, id, in.Tags); err != nil {
+		return Task{}, err
+	}
 	return s.get(ctx, id)
 }
 
 // Restore 把一条已删除的任务按原 ID 与时间戳重新插入，用于撤销删除。
 func (s *TaskStore) Restore(ctx context.Context, t Task) (Task, error) {
-	in, err := TaskInput{Title: t.Title, DueOn: t.DueOn, Priority: t.Priority, Notes: t.Notes}.validate()
+	in, err := TaskInput{
+		Title: t.Title, DueOn: t.DueOn, Priority: t.Priority, Notes: t.Notes, Tags: t.Tags,
+	}.validate()
 	if err != nil {
 		return Task{}, err
 	}
@@ -424,6 +564,10 @@ func (s *TaskStore) Restore(ctx context.Context, t Task) (Task, error) {
 		t.ID, in.Title, completed, in.DueOn, in.Priority, in.Notes, t.CreatedAt, t.UpdatedAt)
 	if err != nil {
 		return Task{}, fmt.Errorf("恢复任务失败: %w", err)
+	}
+	if err := s.setTags(ctx, t.ID, in.Tags); err != nil {
+		_, _ = s.db.Execute(ctx, "DELETE FROM tasks WHERE id = ?", t.ID)
+		return Task{}, err
 	}
 	return s.get(ctx, t.ID)
 }
@@ -460,13 +604,16 @@ func (s *TaskStore) SetCompleted(ctx context.Context, id int64, completed bool) 
 	return s.get(ctx, id)
 }
 
-// Remove 物理删除一条任务。
+// Remove 物理删除一条任务及其标签关联。
 func (s *TaskStore) Remove(ctx context.Context, id int64) error {
-	res, err := s.db.Execute(ctx, "DELETE FROM tasks WHERE id = ?", id)
+	results, err := s.db.Transaction(ctx, []sqlite.Statement{
+		{SQL: "DELETE FROM task_tags WHERE task_id = ?", Args: []any{id}},
+		{SQL: "DELETE FROM tasks WHERE id = ?", Args: []any{id}},
+	})
 	if err != nil {
 		return fmt.Errorf("删除任务失败: %w", err)
 	}
-	if res.Changes == 0 {
+	if len(results) != 2 || results[1].Changes == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -474,11 +621,17 @@ func (s *TaskStore) Remove(ctx context.Context, id int64) error {
 
 // ClearCompleted 清除所有已完成任务，返回清除数量。
 func (s *TaskStore) ClearCompleted(ctx context.Context) (int, error) {
-	res, err := s.db.Execute(ctx, "DELETE FROM tasks WHERE completed = 1")
+	results, err := s.db.Transaction(ctx, []sqlite.Statement{
+		{SQL: "DELETE FROM task_tags WHERE task_id IN (SELECT id FROM tasks WHERE completed = 1)"},
+		{SQL: "DELETE FROM tasks WHERE completed = 1"},
+	})
 	if err != nil {
 		return 0, fmt.Errorf("清除已完成任务失败: %w", err)
 	}
-	return int(res.Changes), nil
+	if len(results) != 2 {
+		return 0, fmt.Errorf("清除已完成任务失败: 结果异常")
+	}
+	return int(results[1].Changes), nil
 }
 
 // Stats 统计未完成与已完成数量。
@@ -615,7 +768,21 @@ func (s *TaskStore) get(ctx context.Context, id int64) (Task, error) {
 	if len(rows.Values) == 0 {
 		return Task{}, ErrNotFound
 	}
-	return taskFromRow(rows.Values[0])
+	t, err := taskFromRow(rows.Values[0])
+	if err != nil {
+		return Task{}, err
+	}
+	tags, err := s.db.Query(ctx, `SELECT t.name FROM task_tags tt JOIN tags t ON t.id = tt.tag_id
+		WHERE tt.task_id = ? ORDER BY t.name`, id)
+	if err != nil {
+		return Task{}, fmt.Errorf("查询标签失败: %w", err)
+	}
+	for _, v := range tags.Values {
+		if len(v) == 1 {
+			t.Tags = append(t.Tags, asString(v[0]))
+		}
+	}
+	return t, nil
 }
 
 // taskFromRow 把一行查询结果转成 Task。

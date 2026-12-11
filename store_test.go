@@ -373,6 +373,13 @@ func TestMigrateLegacySchema(t *testing.T) {
 	if !cols["due_on"] || !cols["priority"] || !cols["notes"] {
 		t.Errorf("新列缺失: %v", cols)
 	}
+	// v3 的关联表也应就绪。
+	for _, table := range []string{"tags", "task_tags"} {
+		rows, err := st2.db.Query(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", table)
+		if err != nil || len(rows.Values) != 1 {
+			t.Errorf("缺少表 %s: %v", table, err)
+		}
+	}
 }
 
 func TestTaskFieldsValidation(t *testing.T) {
@@ -483,6 +490,130 @@ func TestRotateBackup(t *testing.T) {
 	if len(got) != 1 || got[0].Title != "备份任务" {
 		t.Errorf("快照内容不完整: %v", got)
 	}
+}
+
+func TestTaskTags(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	task, err := st.AddTask(ctx, TaskInput{
+		Title: "带标签任务",
+		Tags:  []string{"工作", " 紧急 ", "#工作", "", "紧急"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 去空白、去 #、去重，并按名称排序返回。
+	if len(task.Tags) != 2 || task.Tags[0] != "工作" || task.Tags[1] != "紧急" {
+		t.Errorf("新增标签 = %v, want [工作 紧急]", task.Tags)
+	}
+	list, _ := st.List(ctx, FilterAll)
+	if len(list) != 1 || !slicesEqual(list[0].Tags, task.Tags) {
+		t.Errorf("列表标签 = %v", list[0].Tags)
+	}
+	all, err := st.Tags(ctx)
+	if err != nil || !slicesEqual(all, []string{"工作", "紧急"}) {
+		t.Errorf("标签建议 = %v, %v", all, err)
+	}
+
+	// 更新替换标签，旧关联被清理。
+	updated, err := st.UpdateTask(ctx, task.ID, TaskInput{Title: "带标签任务", Tags: []string{"生活"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slicesEqual(updated.Tags, []string{"生活"}) {
+		t.Errorf("更新后标签 = %v", updated.Tags)
+	}
+	if n := tagLinks(t, st, task.ID); n != 1 {
+		t.Errorf("更新后关联数 = %d, want 1", n)
+	}
+
+	// 删除任务时清理关联。
+	if err := st.Remove(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n := tagLinks(t, st, task.ID); n != 0 {
+		t.Errorf("删除后仍有关联 %d 条", n)
+	}
+}
+
+func TestRestoreTags(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	task, err := st.AddTask(ctx, TaskInput{Title: "恢复标签", Tags: []string{"工作", "本周"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Remove(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := st.Restore(ctx, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slicesEqual(restored.Tags, []string{"工作", "本周"}) {
+		t.Errorf("恢复后标签 = %v", restored.Tags)
+	}
+}
+
+func TestClearCompletedClearsTags(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	task, _ := st.AddTask(ctx, TaskInput{Title: "完成带标签", Tags: []string{"工作"}})
+	if _, err := st.SetCompleted(ctx, task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClearCompleted(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := tagLinks(t, st, task.ID); n != 0 {
+		t.Errorf("清除后仍有关联 %d 条", n)
+	}
+}
+
+func TestTagValidation(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	tooMany := make([]string, 11)
+	for i := range tooMany {
+		tooMany[i] = string(rune('a' + i))
+	}
+	if _, err := st.AddTask(ctx, TaskInput{Title: "x", Tags: tooMany}); err == nil {
+		t.Error("超过 10 个标签未被拦截")
+	}
+	if _, err := st.AddTask(ctx, TaskInput{Title: "x", Tags: []string{strings.Repeat("长", 21)}}); err == nil {
+		t.Error("超长标签未被拦截")
+	}
+	// 空标签直接忽略。
+	ok, err := st.AddTask(ctx, TaskInput{Title: "x", Tags: []string{"", "  "}})
+	if err != nil || len(ok.Tags) != 0 {
+		t.Errorf("空标签应忽略: %v, %v", ok.Tags, err)
+	}
+}
+
+// tagLinks 返回任务关联的标签数。
+func tagLinks(t *testing.T, st *TaskStore, id int64) int {
+	t.Helper()
+	rows, err := st.db.Query(context.Background(), "SELECT COUNT(*) FROM task_tags WHERE task_id = ?", id)
+	if err != nil || len(rows.Values) == 0 {
+		t.Fatalf("统计关联失败: %v", err)
+	}
+	return int(asInt64(rows.Values[0][0]))
+}
+
+// slicesEqual 比较字符串切片。
+func slicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func TestXSSAndSQLSafe(t *testing.T) {
