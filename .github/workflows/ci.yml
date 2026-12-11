@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: windows-latest
+    env:
+      GOARCH: amd64
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Unit and view tests
+        run: go test ./...
+      - name: Go vet
+        run: go vet ./...
+      - name: MyGo native UI vet
+        run: go tool mygo vet .
+
+  build:
+    name: Build installer
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build Windows amd64 app and NSIS installer
+        run: go tool mygo build -platform windows/amd64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: todolist-go-windows-amd64
+          path: |
+            build/windows-amd64/*.exe
+            build/windows-amd64/*.dll
+          if-no-files-found: error
+          retention-days: 14

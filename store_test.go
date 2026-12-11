@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/plugins/sqlite"
 )
 
 // newTestStore 在临时目录建一个测试库。
@@ -299,6 +302,186 @@ func TestBackup(t *testing.T) {
 	got, _ := restored.List(ctx, FilterAll)
 	if len(got) != 1 || got[0].Title != "备份任务" {
 		t.Errorf("备份数据不完整: %v", got)
+	}
+}
+
+func TestMigrateLegacySchema(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy.db")
+
+	// 模拟旧客户端建的库：没有 v2 的三列，user_version 为 0。
+	db, err := sqlite.Open(ctx, path, sqlite.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE tasks (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			title TEXT NOT NULL,
+			completed INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
+		`INSERT INTO tasks (title, created_at, updated_at)
+			VALUES ('旧任务', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+	} {
+		if _, err := db.Execute(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := openStore(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if v, err := userVersion(ctx, st.db); err != nil || v != schemaVersion {
+		t.Fatalf("升级后版本 = %d, %v；want %d", v, err, schemaVersion)
+	}
+	got, err := st.List(ctx, FilterAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Title != "旧任务" || got[0].DueOn != "" {
+		t.Fatalf("旧数据升级后异常: %+v", got)
+	}
+	// 新列可写，旧数据不受影响。
+	if _, err := st.UpdateTask(ctx, got[0].ID, TaskInput{
+		Title: "旧任务", DueOn: "2026-02-01", Priority: PriorityLow, Notes: "补录",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = st.List(ctx, FilterAll)
+	if got[0].DueOn != "2026-02-01" || got[0].Priority != PriorityLow || got[0].Notes != "补录" {
+		t.Errorf("升级后新列不可用: %+v", got[0])
+	}
+
+	// 再次打开应幂等，不重复加列。
+	st2, err := openStore(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	cols, err := tableColumns(ctx, st2.db, "tasks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cols["due_on"] || !cols["priority"] || !cols["notes"] {
+		t.Errorf("新列缺失: %v", cols)
+	}
+}
+
+func TestTaskFieldsValidation(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	task, err := st.AddTask(ctx, TaskInput{
+		Title:    "带字段任务",
+		DueOn:    " 2026-02-01 ",
+		Priority: "HIGH",
+		Notes:    "  一段备注  ",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.DueOn != "2026-02-01" || task.Priority != PriorityHigh || task.Notes != "一段备注" {
+		t.Errorf("字段未规范化: %+v", task)
+	}
+
+	bad := []TaskInput{
+		{Title: "x", DueOn: "2026/02/01"},
+		{Title: "x", DueOn: "2026-02-30"},
+		{Title: "x", Priority: "urgent"},
+		{Title: "x", Notes: strings.Repeat("备", 2001)},
+	}
+	for _, in := range bad {
+		if _, err := st.AddTask(ctx, in); err == nil {
+			t.Errorf("非法输入未被拦截: %+v", in)
+		}
+	}
+	// 空值应合法并落库为空串。
+	empty, err := st.AddTask(ctx, TaskInput{Title: "无字段"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.DueOn != "" || empty.Priority != "" || empty.Notes != "" {
+		t.Errorf("空字段 = %+v", empty)
+	}
+}
+
+func TestRestoreDeletedTask(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	task, err := st.AddTask(ctx, TaskInput{
+		Title: "可恢复", DueOn: "2026-03-01", Priority: PriorityMedium, Notes: "备注",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SetCompleted(ctx, task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	complete, _ := st.get(ctx, task.ID)
+	if err := st.Remove(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := st.Restore(ctx, complete)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.ID != complete.ID || restored.CreatedAt != complete.CreatedAt ||
+		!restored.Completed || restored.DueOn != "2026-03-01" ||
+		restored.Priority != PriorityMedium || restored.Notes != "备注" {
+		t.Errorf("恢复结果不一致: %+v vs %+v", restored, complete)
+	}
+	// 同一 ID 再次恢复应失败（主键冲突）。
+	if _, err := st.Restore(ctx, complete); err == nil {
+		t.Error("重复恢复应失败")
+	}
+}
+
+func TestRotateBackup(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	if _, err := st.Add(ctx, "备份任务"); err != nil {
+		t.Fatal(err)
+	}
+	var latest string
+	for i := 0; i < 3; i++ {
+		path, err := st.RotateBackup(ctx, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest = path
+		time.Sleep(5 * time.Millisecond) // 文件名精确到毫秒。
+	}
+	entries, err := os.ReadDir(st.BackupDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshots int
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), backupPrefix) && strings.HasSuffix(e.Name(), ".db") {
+			snapshots++
+		}
+	}
+	if snapshots != 2 {
+		t.Errorf("轮转后快照数 = %d, want 2", snapshots)
+	}
+	// 最新快照应可独立打开并读到数据。
+	restored, err := openStore(ctx, latest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	got, _ := restored.List(ctx, FilterAll)
+	if len(got) != 1 || got[0].Title != "备份任务" {
+		t.Errorf("快照内容不完整: %v", got)
 	}
 }
 

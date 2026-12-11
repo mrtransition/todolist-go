@@ -8,6 +8,10 @@
 //	created_at TEXT    NOT NULL（ISO8601，默认 now）
 //	updated_at TEXT    NOT NULL（由触发器统一维护）
 //
+//	v2 追加的可空列：due_on（本地日期 YYYY-MM-DD）、priority（high/medium/low）、
+//	notes（自由文本）。结构版本记录在 PRAGMA user_version 中并幂等迁移，
+//	旧版客户端忽略这些列仍可正常工作。
+//
 // updated_at 由 trg_tasks_updated_at 触发器维护，应用层不重复写入。
 // 另有 settings 键值表保存窗口/托盘等应用设置，不影响 tasks 表兼容性。
 // 所有语句均为参数化查询；默认路径 %APPDATA%\SimpleTodolist\data\todolist.db，
@@ -21,6 +25,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -29,12 +34,34 @@ import (
 )
 
 // Task 是一条待办事项。
+//
+// DueOn、Priority、Notes 是 v2 追加的可空列：旧版客户端读写时忽略它们，
+// 数据仍可互通。DueOn 为本地日期 YYYY-MM-DD，空串表示无截止日期；
+// Priority 取 high、medium、low 或空串；Notes 为自由文本。
 type Task struct {
 	ID        int64  `json:"id"`
 	Title     string `json:"title"`
 	Completed bool   `json:"completed"`
+	DueOn     string `json:"dueOn"`
+	Priority  string `json:"priority"`
+	Notes     string `json:"notes"`
 	CreatedAt string `json:"createdAt"`
 	UpdatedAt string `json:"updatedAt"`
+}
+
+// 优先级取值。
+const (
+	PriorityHigh   = "high"
+	PriorityMedium = "medium"
+	PriorityLow    = "low"
+)
+
+// TaskInput 是可写入的任务字段。
+type TaskInput struct {
+	Title    string
+	DueOn    string
+	Priority string
+	Notes    string
 }
 
 // Stats 汇总未完成与已完成数量。
@@ -57,7 +84,11 @@ const (
 var ErrNotFound = errors.New("任务不存在")
 
 const (
-	columns = "id, title, completed, created_at, updated_at"
+	// schemaVersion 是当前应用写入 PRAGMA user_version 的版本号。
+	// v1：基础表、索引与触发器；v2：due_on、priority、notes 三个可空列。
+	schemaVersion = 2
+
+	columns = "id, title, completed, due_on, priority, notes, created_at, updated_at"
 	// 与 src/schema.sql 保持一致；Execute 一次只接受一条语句，故拆为多条。
 	sqlCreateTable = `CREATE TABLE IF NOT EXISTS tasks (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -76,6 +107,7 @@ const (
 )`
 	sqlIndexCompleted = `CREATE INDEX IF NOT EXISTS idx_tasks_completed ON tasks(completed)`
 	sqlIndexCreatedAt = `CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC)`
+	sqlIndexDueOn     = `CREATE INDEX IF NOT EXISTS idx_tasks_due_on ON tasks(due_on)`
 	sqlTriggerUpdated = `CREATE TRIGGER IF NOT EXISTS trg_tasks_updated_at
 AFTER UPDATE ON tasks
 FOR EACH ROW
@@ -107,13 +139,112 @@ func openStore(ctx context.Context, path string) (*TaskStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("启用 WAL 失败: %w", err)
 	}
-	for _, stmt := range []string{sqlCreateTable, sqlCreateSettings, sqlIndexCompleted, sqlIndexCreatedAt, sqlTriggerUpdated} {
-		if _, err := db.Execute(ctx, stmt); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("初始化数据库结构失败: %w", err)
-		}
+	if err := migrate(ctx, db); err != nil {
+		db.Close()
+		return nil, err
 	}
 	return &TaskStore{db: db, path: path}, nil
+}
+
+// migrate 把数据库结构升级到 schemaVersion。
+//
+// 版本记录在 PRAGMA user_version 中：每一步迁移与版本号在同一事务里提交，
+// 中途失败会整体回滚，下次启动可安全重试。旧库（user_version 为 0）
+// 先幂等重建 v1 的基础结构，再按需补齐 v2 的列，不会丢失既有数据。
+func migrate(ctx context.Context, db *sqlite.DB) error {
+	current, err := userVersion(ctx, db)
+	if err != nil {
+		return err
+	}
+	if current > schemaVersion {
+		return fmt.Errorf("数据库结构版本 %d 高于当前应用支持的 %d，请升级应用", current, schemaVersion)
+	}
+	for version := current + 1; version <= schemaVersion; version++ {
+		stmts, err := migrationStatements(ctx, db, version)
+		if err != nil {
+			return err
+		}
+		stmts = append(stmts, sqlite.Statement{
+			SQL: fmt.Sprintf("PRAGMA user_version = %d", version),
+		})
+		if _, err := db.Transaction(ctx, stmts); err != nil {
+			return fmt.Errorf("升级数据库结构到 v%d 失败: %w", version, err)
+		}
+	}
+	return nil
+}
+
+// userVersion 读取 PRAGMA user_version。
+func userVersion(ctx context.Context, db *sqlite.DB) (int, error) {
+	rows, err := db.Query(ctx, "PRAGMA user_version")
+	if err != nil {
+		return 0, fmt.Errorf("读取数据库结构版本失败: %w", err)
+	}
+	if len(rows.Values) == 0 || len(rows.Values[0]) != 1 {
+		return 0, fmt.Errorf("读取数据库结构版本失败: 返回为空")
+	}
+	return int(asInt64(rows.Values[0][0])), nil
+}
+
+// migrationStatements 返回升到 version 需要的语句。
+func migrationStatements(ctx context.Context, db *sqlite.DB, version int) ([]sqlite.Statement, error) {
+	switch version {
+	case 1:
+		return statements(
+			sqlCreateTable,
+			sqlCreateSettings,
+			sqlIndexCompleted,
+			sqlIndexCreatedAt,
+			sqlTriggerUpdated,
+		), nil
+	case 2:
+		// 逐列检查后再补，兼容“列已加但版本号未写入”的半完成状态。
+		existing, err := tableColumns(ctx, db, "tasks")
+		if err != nil {
+			return nil, err
+		}
+		var stmts []sqlite.Statement
+		if !existing["due_on"] {
+			stmts = append(stmts, sqlite.Statement{SQL: `ALTER TABLE tasks ADD COLUMN due_on TEXT`})
+		}
+		if !existing["priority"] {
+			stmts = append(stmts, sqlite.Statement{
+				SQL: `ALTER TABLE tasks ADD COLUMN priority TEXT CHECK (priority IS NULL OR priority IN ('high', 'medium', 'low'))`,
+			})
+		}
+		if !existing["notes"] {
+			stmts = append(stmts, sqlite.Statement{SQL: `ALTER TABLE tasks ADD COLUMN notes TEXT`})
+		}
+		stmts = append(stmts, sqlite.Statement{SQL: sqlIndexDueOn})
+		return stmts, nil
+	default:
+		return nil, fmt.Errorf("未知的数据库迁移版本: %d", version)
+	}
+}
+
+// statements 把若干 SQL 文本包成事务语句。
+func statements(sqls ...string) []sqlite.Statement {
+	out := make([]sqlite.Statement, 0, len(sqls))
+	for _, sql := range sqls {
+		out = append(out, sqlite.Statement{SQL: sql})
+	}
+	return out
+}
+
+// tableColumns 返回表的列名集合。
+func tableColumns(ctx context.Context, db *sqlite.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return nil, fmt.Errorf("读取表结构失败: %w", err)
+	}
+	cols := make(map[string]bool, len(rows.Values))
+	for _, v := range rows.Values {
+		// cid | name | type | notnull | dflt_value | pk
+		if len(v) >= 2 {
+			cols[asString(v[1])] = true
+		}
+	}
+	return cols, nil
 }
 
 // defaultDBPath 返回默认数据库路径：环境变量 TODOLIST_DB 优先，
@@ -156,6 +287,60 @@ func validateTitle(title string) (string, error) {
 	return t, nil
 }
 
+// validateDueOn 校验截止日期：空串或 YYYY-MM-DD。
+func validateDueOn(due string) (string, error) {
+	due = strings.TrimSpace(due)
+	if due == "" {
+		return "", nil
+	}
+	t, err := time.Parse("2006-01-02", due)
+	if err != nil {
+		return "", errors.New("截止日期格式应为 YYYY-MM-DD")
+	}
+	return t.Format("2006-01-02"), nil
+}
+
+// validatePriority 校验优先级：空串、high、medium 或 low。
+func validatePriority(p string) (string, error) {
+	p = strings.ToLower(strings.TrimSpace(p))
+	switch p {
+	case "", PriorityHigh, PriorityMedium, PriorityLow:
+		return p, nil
+	default:
+		return "", errors.New("优先级无效")
+	}
+}
+
+// validateNotes 校验备注：去首尾空格后不超过 2000 个字符。
+func validateNotes(notes string) (string, error) {
+	notes = strings.TrimSpace(notes)
+	if utf8.RuneCountInString(notes) > 2000 {
+		return "", errors.New("备注不能超过 2000 个字符")
+	}
+	return notes, nil
+}
+
+// validate 校验并规范化全部可写字段。
+func (in TaskInput) validate() (TaskInput, error) {
+	title, err := validateTitle(in.Title)
+	if err != nil {
+		return TaskInput{}, err
+	}
+	due, err := validateDueOn(in.DueOn)
+	if err != nil {
+		return TaskInput{}, err
+	}
+	priority, err := validatePriority(in.Priority)
+	if err != nil {
+		return TaskInput{}, err
+	}
+	notes, err := validateNotes(in.Notes)
+	if err != nil {
+		return TaskInput{}, err
+	}
+	return TaskInput{Title: title, DueOn: due, Priority: priority, Notes: notes}, nil
+}
+
 // List 返回按筛选条件的任务，按创建时间倒序（与需求规格说明书 9.2 一致）。
 func (s *TaskStore) List(ctx context.Context, filter Filter) ([]Task, error) {
 	q := "SELECT " + columns + " FROM tasks"
@@ -176,31 +361,71 @@ func (s *TaskStore) List(ctx context.Context, filter Filter) ([]Task, error) {
 	}
 	tasks := make([]Task, 0, len(rows.Values))
 	for _, v := range rows.Values {
-		if len(v) != 5 {
-			return nil, fmt.Errorf("任务记录字段数异常: %d", len(v))
+		t, err := taskFromRow(v)
+		if err != nil {
+			return nil, err
 		}
-		tasks = append(tasks, Task{
-			ID:        asInt64(v[0]),
-			Title:     asString(v[1]),
-			Completed: asInt64(v[2]) == 1,
-			CreatedAt: asString(v[3]),
-			UpdatedAt: asString(v[4]),
-		})
+		tasks = append(tasks, t)
 	}
 	return tasks, nil
 }
 
 // Add 新增一条未完成任务，返回新任务。
 func (s *TaskStore) Add(ctx context.Context, title string) (Task, error) {
-	t, err := validateTitle(title)
+	return s.AddTask(ctx, TaskInput{Title: title})
+}
+
+// AddTask 新增一条任务（含可选的截止日期、优先级与备注）。
+func (s *TaskStore) AddTask(ctx context.Context, in TaskInput) (Task, error) {
+	in, err := in.validate()
 	if err != nil {
 		return Task{}, err
 	}
-	res, err := s.db.Execute(ctx, "INSERT INTO tasks (title) VALUES (?)", t)
+	res, err := s.db.Execute(ctx, `INSERT INTO tasks (title, due_on, priority, notes)
+		VALUES (?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''))`,
+		in.Title, in.DueOn, in.Priority, in.Notes)
 	if err != nil {
 		return Task{}, fmt.Errorf("保存任务失败: %w", err)
 	}
 	return s.get(ctx, res.LastInsertID)
+}
+
+// UpdateTask 修改任务全部可写字段并返回最新任务；任务不存在返回 ErrNotFound。
+func (s *TaskStore) UpdateTask(ctx context.Context, id int64, in TaskInput) (Task, error) {
+	in, err := in.validate()
+	if err != nil {
+		return Task{}, err
+	}
+	res, err := s.db.Execute(ctx, `UPDATE tasks
+		SET title = ?, due_on = NULLIF(?, ''), priority = NULLIF(?, ''), notes = NULLIF(?, '')
+		WHERE id = ?`,
+		in.Title, in.DueOn, in.Priority, in.Notes, id)
+	if err != nil {
+		return Task{}, fmt.Errorf("更新任务失败: %w", err)
+	}
+	if res.Changes == 0 {
+		return Task{}, ErrNotFound
+	}
+	return s.get(ctx, id)
+}
+
+// Restore 把一条已删除的任务按原 ID 与时间戳重新插入，用于撤销删除。
+func (s *TaskStore) Restore(ctx context.Context, t Task) (Task, error) {
+	in, err := TaskInput{Title: t.Title, DueOn: t.DueOn, Priority: t.Priority, Notes: t.Notes}.validate()
+	if err != nil {
+		return Task{}, err
+	}
+	completed := 0
+	if t.Completed {
+		completed = 1
+	}
+	_, err = s.db.Execute(ctx, `INSERT INTO tasks (id, title, completed, due_on, priority, notes, created_at, updated_at)
+		VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), ?, ?)`,
+		t.ID, in.Title, completed, in.DueOn, in.Priority, in.Notes, t.CreatedAt, t.UpdatedAt)
+	if err != nil {
+		return Task{}, fmt.Errorf("恢复任务失败: %w", err)
+	}
+	return s.get(ctx, t.ID)
 }
 
 // UpdateTitle 修改任务标题并返回最新任务；任务不存在返回 ErrNotFound。
@@ -318,6 +543,69 @@ func (s *TaskStore) Backup(ctx context.Context, dest string) error {
 	return dst.Sync()
 }
 
+// backupPrefix 是自动备份文件名前缀，便于轮转时识别。
+const backupPrefix = "todolist-"
+
+// BackupDir 返回数据库旁的备份目录。
+func (s *TaskStore) BackupDir() string {
+	return filepath.Join(filepath.Dir(s.path), "backups")
+}
+
+// RotateBackup 在备份目录写一份带时间戳的快照，并只保留最近 keep 份。
+// 返回快照路径。启动时调用即可完成“自动备份 + 轮转”。
+func (s *TaskStore) RotateBackup(ctx context.Context, keep int) (string, error) {
+	if keep < 1 {
+		keep = 1
+	}
+	dir := s.BackupDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("创建备份目录失败: %w", err)
+	}
+	now := time.Now()
+	name := backupPrefix + now.Format("20060102-150405.000") + ".db"
+	dest := filepath.Join(dir, name)
+	// 先写临时文件再改名，避免崩溃时留下被当作有效快照的半份文件。
+	tmp := dest + ".tmp"
+	if err := s.Backup(ctx, tmp); err != nil {
+		os.Remove(tmp)
+		return "", err
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		os.Remove(tmp)
+		return "", fmt.Errorf("保存备份快照失败: %w", err)
+	}
+	if err := pruneBackups(dir, keep); err != nil {
+		return dest, err
+	}
+	return dest, nil
+}
+
+// pruneBackups 删除超出 keep 份的旧快照（按文件名时间戳排序）。
+func pruneBackups(dir string, keep int) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("读取备份目录失败: %w", err)
+	}
+	var names []string
+	for _, e := range entries {
+		n := e.Name()
+		if e.IsDir() || !strings.HasPrefix(n, backupPrefix) || !strings.HasSuffix(n, ".db") {
+			continue
+		}
+		names = append(names, n)
+	}
+	if len(names) <= keep {
+		return nil
+	}
+	sort.Strings(names)
+	for _, n := range names[:len(names)-keep] {
+		if err := os.Remove(filepath.Join(dir, n)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("清理旧备份失败: %w", err)
+		}
+	}
+	return nil
+}
+
 // get 按 ID 取一条任务。
 func (s *TaskStore) get(ctx context.Context, id int64) (Task, error) {
 	rows, err := s.db.Query(ctx, "SELECT "+columns+" FROM tasks WHERE id = ?", id)
@@ -327,16 +615,23 @@ func (s *TaskStore) get(ctx context.Context, id int64) (Task, error) {
 	if len(rows.Values) == 0 {
 		return Task{}, ErrNotFound
 	}
-	v := rows.Values[0]
-	if len(v) != 5 {
+	return taskFromRow(rows.Values[0])
+}
+
+// taskFromRow 把一行查询结果转成 Task。
+func taskFromRow(v []any) (Task, error) {
+	if len(v) != 8 {
 		return Task{}, fmt.Errorf("任务记录字段数异常: %d", len(v))
 	}
 	return Task{
 		ID:        asInt64(v[0]),
 		Title:     asString(v[1]),
 		Completed: asInt64(v[2]) == 1,
-		CreatedAt: asString(v[3]),
-		UpdatedAt: asString(v[4]),
+		DueOn:     asString(v[3]),
+		Priority:  asString(v[4]),
+		Notes:     asString(v[5]),
+		CreatedAt: asString(v[6]),
+		UpdatedAt: asString(v[7]),
 	}, nil
 }
 

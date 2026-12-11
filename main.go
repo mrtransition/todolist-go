@@ -2,12 +2,15 @@
 //
 // 以单一 Go 二进制替代 .NET Framework + WebView2 桌面版：
 //   - 界面由 mygo ui 包在 GPU 上直接绘制，无 WebView、无 HTML/JS；
-//   - 数据层为 mygo 官方 SQLite 插件（无 cgo），tasks 表结构与
-//     Node Web 版 / .NET 桌面版完全一致，数据库默认仍位于
+//   - 数据层为 mygo 官方 SQLite 插件（无 cgo），tasks 表在 Node Web 版 /
+//     .NET 桌面版五列基础上可空追加三列，旧客户端仍可读写，数据库默认仍位于
 //     %APPDATA%\SimpleTodolist\data\todolist.db，现有数据无缝继承；
 //   - 功能对齐《简单 Todolist 需求规格说明书》FR-01～FR-09。
 //
 // 构建（Windows x64）：$env:GOARCH='amd64'; go tool mygo build
+//
+// v2 起：启动自动备份轮转、删除撤销、标题搜索与创建/更新时间排序、
+// 今日/所有日期视图，以及截止日期、优先级、备注三个可空列。
 package main
 
 import (
@@ -21,10 +24,13 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// backupKeep 是启动备份保留的快照份数。
+const backupKeep = 10
+
 func main() {
 	app := mygo.App
 	app.SetName("SimpleTodolist") // 决定用户数据目录与窗口状态存储。
-	app.SetVersion("2.0.0")
+	app.SetVersion("2.1.0")
 
 	// 单实例：重复启动时唤起已有窗口后退出。
 	if !app.RequestSingleInstanceLock() {
@@ -35,6 +41,13 @@ func main() {
 	store, err := openDefaultStore(ctx)
 	if err != nil {
 		log.Fatal(err)
+	}
+
+	// 启动时自动做一次轮转快照：单文件数据库损坏时仍有可回退的副本。
+	if path, err := store.RotateBackup(ctx, backupKeep); err != nil {
+		log.Printf("启动备份失败: %v", err)
+	} else {
+		log.Printf("已创建启动备份: %s", path)
 	}
 
 	a := newApp(store)

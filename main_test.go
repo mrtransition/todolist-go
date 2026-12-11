@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -174,14 +176,14 @@ func TestDeleteTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 确认弹窗出现。
-	if !tt.HasText("确定删除「买牛奶」吗？此操作不可恢复。") {
+	if !tt.HasText("确定删除「买牛奶」吗？删除后可在提示中撤销。") {
 		t.Errorf("删除确认未出现, texts %q", tt.Texts())
 	}
 	if err := tt.Click("删除"); err != nil {
 		t.Fatal(err)
 	}
-	if tt.HasText("买牛奶") {
-		t.Errorf("删除后任务仍在, texts %q", tt.Texts())
+	if !tt.HasText("已删除「买牛奶」") {
+		t.Errorf("删除后应提示可撤销, texts %q", tt.Texts())
 	}
 	if !tt.HasText("还有 1 项未完成") {
 		t.Errorf("删除后统计未更新, texts %q", tt.Texts())
@@ -189,6 +191,34 @@ func TestDeleteTask(t *testing.T) {
 	got, _ := a.store.List(context.Background(), FilterAll)
 	if len(got) != 1 {
 		t.Errorf("删除未入库, got %d", len(got))
+	}
+}
+
+func TestUndoDelete(t *testing.T) {
+	a := newTestApp(t)
+	a.view2(t)
+	tt := ui.NewTester(a.view, 480, 640)
+
+	if err := tt.Click("删除任务：买牛奶"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("删除"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("撤销"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("买牛奶") {
+		t.Errorf("撤销后任务应恢复, texts %q", tt.Texts())
+	}
+	got, _ := a.store.List(context.Background(), FilterAll)
+	if len(got) != 2 {
+		t.Errorf("撤销后应恢复为 2 条, got %d", len(got))
+	}
+	// 恢复的记录保持原 ID 与标题。
+	restored, err := a.store.get(context.Background(), 1)
+	if err != nil || restored.Title != "买牛奶" {
+		t.Errorf("撤销的记录不可读: %+v, %v", restored, err)
 	}
 }
 
@@ -244,7 +274,7 @@ func TestViewClearCompleted(t *testing.T) {
 	if err := tt.Click("清除已完成"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("确定清除所有已完成任务吗？此操作不可恢复。") {
+	if !tt.HasText("确定清除所有已完成任务吗？") {
 		t.Errorf("清除确认未出现, texts %q", tt.Texts())
 	}
 	if err := tt.Click("清除"); err != nil {
@@ -261,8 +291,8 @@ func TestViewClearCompleted(t *testing.T) {
 func TestEmptyState(t *testing.T) {
 	a := newTestApp(t)
 	tt := ui.NewTester(a.view, 480, 640)
-	if !tt.HasText("暂无待办事项") {
-		t.Errorf("初始应显示空态, texts %q", tt.Texts())
+	if !tt.HasText("今日暂无任务") {
+		t.Errorf("初始应显示今日空态, texts %q", tt.Texts())
 	}
 }
 
@@ -274,6 +304,193 @@ func TestPersistenceInView(t *testing.T) {
 	tt := ui.NewTester(a.view, 480, 640)
 	if !tt.HasText("买牛奶") || !tt.HasText("写周报") {
 		t.Errorf("重载后任务丢失, texts %q", tt.Texts())
+	}
+}
+
+func TestSearchTask(t *testing.T) {
+	a := newTestApp(t)
+	a.view2(t)
+	tt := ui.NewTester(a.view, 480, 640)
+
+	if err := tt.Focus("搜索任务"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("牛奶")
+	if !tt.HasText("买牛奶") || tt.HasText("写周报") {
+		t.Errorf("搜索应只保留匹配任务, texts %q", tt.Texts())
+	}
+	// 清空搜索后恢复全部。
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
+	if !tt.HasText("买牛奶") || !tt.HasText("写周报") {
+		t.Errorf("清空搜索后应恢复全部, texts %q", tt.Texts())
+	}
+}
+
+func TestScopeTodayHidesFuture(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	future := time.Now().AddDate(0, 0, 3).Format("2006-01-02")
+	if _, err := a.store.AddTask(ctx, TaskInput{Title: "未来任务", DueOn: future}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.store.AddTask(ctx, TaskInput{Title: "无日期任务"}); err != nil {
+		t.Fatal(err)
+	}
+	a.reload()
+	tt := ui.NewTester(a.view, 480, 640)
+
+	if tt.HasText("未来任务") {
+		t.Errorf("今日视图不应显示之后的任务, texts %q", tt.Texts())
+	}
+	if !tt.HasText("无日期任务") {
+		t.Errorf("今日视图应保留无日期任务, texts %q", tt.Texts())
+	}
+	if err := tt.Click("所有日期"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("未来任务") {
+		t.Errorf("所有日期视图应显示未来任务, texts %q", tt.Texts())
+	}
+}
+
+func TestAddTaskWithDetails(t *testing.T) {
+	a := newTestApp(t)
+	tt := ui.NewTester(a.view, 480, 640)
+
+	if err := tt.Click("新任务标题"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("交房租")
+	// 直接写入可选字段的信号（日历交互由 store 测试覆盖）。
+	a.addDueSet.Set(true)
+	a.addDueAt.Set(time.Now())
+	a.addPriority.Set("高")
+	a.addNotes.Set("转账给房东")
+	if err := tt.Click("添加"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := a.store.List(context.Background(), FilterAll)
+	if len(got) != 1 {
+		t.Fatalf("新增失败: %v", got)
+	}
+	task := got[0]
+	if task.Priority != PriorityHigh || task.Notes != "转账给房东" {
+		t.Errorf("可选字段未写入: %+v", task)
+	}
+	if task.DueOn != todayKey() {
+		t.Errorf("截止日期 = %q, want %q", task.DueOn, todayKey())
+	}
+	if !tt.HasText("高优先级") || !tt.HasText("转账给房东") {
+		t.Errorf("列表应显示优先级与备注, texts %q", tt.Texts())
+	}
+}
+
+func TestEditTaskDetails(t *testing.T) {
+	a := newTestApp(t)
+	a.view2(t)
+	tt := ui.NewTester(a.view, 480, 640)
+
+	if err := tt.Click("编辑任务：买牛奶"); err != nil {
+		t.Fatal(err)
+	}
+	a.editPriority.Set("中")
+	a.editNotes.Set("低脂的")
+	a.editDueSet.Set(true)
+	a.editDueAt.Set(time.Now())
+	if err := tt.Click("保存"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := a.store.List(context.Background(), FilterAll)
+	var edited Task
+	for _, task := range got {
+		if task.Title == "买牛奶" {
+			edited = task
+		}
+	}
+	if edited.Priority != PriorityMedium || edited.Notes != "低脂的" || edited.DueOn != todayKey() {
+		t.Errorf("编辑字段未保存: %+v", edited)
+	}
+	if !tt.HasText("中优先级") || !tt.HasText("低脂的") {
+		t.Errorf("列表应显示新的优先级与备注, texts %q", tt.Texts())
+	}
+}
+
+func TestBuildList(t *testing.T) {
+	today := "2026-01-10"
+	tasks := []Task{
+		{ID: 1, Title: "旧任务", CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-09T00:00:00Z", DueOn: "2026-01-09"},
+		{ID: 2, Title: "今天买牛奶", CreatedAt: "2026-01-02T00:00:00Z", UpdatedAt: "2026-01-08T00:00:00Z", DueOn: today},
+		{ID: 3, Title: "之后写周报", CreatedAt: "2026-01-03T00:00:00Z", UpdatedAt: "2026-01-07T00:00:00Z", DueOn: "2026-01-20"},
+		{ID: 4, Title: "无日期", CreatedAt: "2026-01-04T00:00:00Z", UpdatedAt: "2026-01-06T00:00:00Z"},
+		{ID: 5, Title: "无日期二", CreatedAt: "2026-01-05T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z"},
+	}
+
+	// 今日视图：逾期、今天、无日期，不显示之后。
+	items := buildList(tasks, listOptions{Filter: FilterAll, SortMode: sortLabels[0], Scope: 0, Today: today})
+	var headers []string
+	var ids []int64
+	for _, it := range items {
+		if it.Header != "" {
+			headers = append(headers, it.Header)
+			continue
+		}
+		ids = append(ids, it.Task.ID)
+	}
+	if len(headers) != 3 || headers[0] != "逾期 · 1" || headers[1] != "今天 · 1" || headers[2] != "无日期 · 2" {
+		t.Errorf("今日分组 = %v", headers)
+	}
+	if !slices.Equal(ids, []int64{1, 2, 5, 4}) {
+		t.Errorf("今日视图任务 = %v", ids)
+	}
+
+	// 所有日期视图有四段，按创建时间倒序。
+	items = buildList(tasks, listOptions{Filter: FilterAll, SortMode: sortLabels[0], Scope: 1, Today: today})
+	headers = nil
+	for _, it := range items {
+		if it.Header != "" {
+			headers = append(headers, it.Header)
+		}
+	}
+	if len(headers) != 4 {
+		t.Errorf("所有日期分组 = %v", headers)
+	}
+	var todayIDs []int64
+	for _, it := range items {
+		if it.Header == "" {
+			todayIDs = append(todayIDs, it.Task.ID)
+		}
+	}
+	// 各组内创建时间倒序：逾期(1)、今天(2)、之后(3)、无日期(5、4)。
+	if !slices.Equal(todayIDs, []int64{1, 2, 3, 5, 4}) {
+		t.Errorf("创建时间排序 = %v", todayIDs)
+	}
+
+	// 按更新时间倒序时无日期组内变为 4、5。
+	items = buildList(tasks, listOptions{Filter: FilterAll, SortMode: sortLabels[1], Scope: 1, Today: today})
+	todayIDs = nil
+	for _, it := range items {
+		if it.Header == "" {
+			todayIDs = append(todayIDs, it.Task.ID)
+		}
+	}
+	if !slices.Equal(todayIDs, []int64{1, 2, 3, 4, 5}) {
+		t.Errorf("更新时间排序 = %v", todayIDs)
+	}
+
+	// 搜索标题，忽略大小写。
+	items = buildList(tasks, listOptions{Filter: FilterAll, Search: "牛奶", SortMode: sortLabels[0], Scope: 1, Today: today})
+	if len(items) != 2 || items[1].Task.Title != "今天买牛奶" {
+		t.Errorf("搜索匹配 = %+v", items)
+	}
+
+	// 已完成筛选。
+	done := append([]Task(nil), tasks...)
+	done[1].Completed = true
+	items = buildList(done, listOptions{Filter: FilterCompleted, SortMode: sortLabels[0], Scope: 1, Today: today})
+	if len(items) != 2 || items[1].Task.ID != 2 {
+		t.Errorf("已完成筛选 = %+v", items)
 	}
 }
 
