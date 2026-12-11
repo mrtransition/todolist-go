@@ -1,0 +1,8 @@
+{
+  "name": "我的待办",
+  "identifier": "com.simpletodolist.desktop",
+  "version": "2.0.0",
+  "out": "build",
+  "ios": { "minimumSystemVersion": "17.0" },
+  "android": { "minSdk": 26 }
+}
