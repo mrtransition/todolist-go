@@ -48,6 +48,7 @@ type listOptions struct {
 	Filter   Filter
 	Search   string
 	Tag      string // 只显示带此标签的任务
+	List     *int64 // nil 表示跨清单；0 表示收件箱，>0 表示指定清单
 	SortMode string
 	Scope    int
 	Today    string // 本地日期 YYYY-MM-DD
@@ -73,6 +74,20 @@ type app struct {
 	draft     *ui.Signal[string]   // 新任务输入
 	addError  *ui.Signal[string]   // 新增校验错误
 	knownTags *ui.Signal[[]string] // 已用标签，作为输入建议
+
+	// 清单。
+	lists         *ui.Signal[[]TaskList] // 全部清单
+	listOptions   *ui.Signal[[]string]   // 筛选下拉：全部清单 / 收件箱 / 各清单
+	assignOptions *ui.Signal[[]string]   // 指派下拉：收件箱 / 各清单
+	listFilter    *ui.Signal[string]     // 当前查看的清单
+	addList       *ui.Signal[string]     // 新任务所属清单
+	editList      *ui.Signal[string]     // 编辑中的任务所属清单
+	askList       *ui.Signal[bool]       // 新建 / 重命名清单弹窗
+	listName      *ui.Signal[string]     // 清单名输入
+	listError     *ui.Signal[string]     // 清单校验错误
+	listEditID    *ui.Signal[int64]      // 0 新建，>0 重命名
+	askDeleteList *ui.Signal[bool]       // 删除清单确认
+	deleteListID  *ui.Signal[int64]
 
 	// 新增表单的可选字段。
 	addDueAt    *ui.Signal[time.Time]
@@ -124,6 +139,18 @@ func newApp(store *TaskStore) *app {
 		tagFilter:      ui.NewSignal(""),
 		sortMode:       ui.NewSignal(sortLabels[0]),
 		knownTags:      ui.NewSignalFunc([]string(nil), nil),
+		lists:          ui.NewSignalFunc([]TaskList(nil), nil),
+		listOptions:    ui.NewSignalFunc([]string(nil), nil),
+		assignOptions:  ui.NewSignalFunc([]string(nil), nil),
+		listFilter:     ui.NewSignal(ListAllName),
+		addList:        ui.NewSignal(ListInboxName),
+		editList:       ui.NewSignal(ListInboxName),
+		askList:        ui.NewSignal(false),
+		listName:       ui.NewSignal(""),
+		listError:      ui.NewSignal(""),
+		listEditID:     ui.NewSignal[int64](0),
+		askDeleteList:  ui.NewSignal(false),
+		deleteListID:   ui.NewSignal[int64](0),
 		draft:          ui.NewSignal(""),
 		addError:       ui.NewSignal(""),
 		addDueAt:       ui.NewSignal(now),
@@ -154,6 +181,7 @@ func newApp(store *TaskStore) *app {
 			Filter:   filters[a.filter.Get()],
 			Search:   a.search.Get(),
 			Tag:      a.tagFilter.Get(),
+			List:     a.listIDFor(a.listFilter.Get()),
 			SortMode: a.sortMode.Get(),
 			Scope:    a.scope.Get(),
 			Today:    todayKey(),
@@ -187,6 +215,7 @@ func newApp(store *TaskStore) *app {
 		}
 		return n
 	}, intEqual)
+	a.refreshLists()
 	return a
 }
 
@@ -206,6 +235,8 @@ func itemsEqual(x, y []listItem) bool {
 			a.Task.DueOn != b.Task.DueOn ||
 			a.Task.Priority != b.Task.Priority ||
 			a.Task.Notes != b.Task.Notes ||
+			a.Task.ListID != b.Task.ListID ||
+			a.Task.ListName != b.Task.ListName ||
 			a.Task.CreatedAt != b.Task.CreatedAt ||
 			a.Task.UpdatedAt != b.Task.UpdatedAt ||
 			!slices.Equal(a.Task.Tags, b.Task.Tags) {
@@ -230,6 +261,9 @@ func buildList(tasks []Task, o listOptions) []listItem {
 			continue
 		}
 		if o.Tag != "" && !slices.Contains(t.Tags, o.Tag) {
+			continue
+		}
+		if o.List != nil && t.ListID != *o.List {
 			continue
 		}
 		if q != "" && !matchesTask(t, q) {
@@ -342,11 +376,86 @@ func (a *app) reload() {
 	if tags, err := a.store.Tags(context.Background()); err == nil {
 		a.knownTags.Set(tags)
 	}
+	a.refreshLists()
+}
+
+// refreshLists 从数据库重载清单，并刷新两个下拉框的选项。
+func (a *app) refreshLists() {
+	lists, err := a.store.Lists(context.Background())
+	if err != nil {
+		a.toastErr(err)
+		return
+	}
+	a.lists.Set(lists)
+
+	names := make([]string, 0, len(lists)+2)
+	names = append(names, ListAllName, ListInboxName)
+	assign := make([]string, 0, len(lists)+1)
+	assign = append(assign, ListInboxName)
+	for _, l := range lists {
+		names = append(names, l.Name)
+		assign = append(assign, l.Name)
+	}
+	a.listOptions.Set(names)
+	a.assignOptions.Set(assign)
+	// 清单被删除或改名后，让选择回落到仍然存在的项。
+	if !slices.Contains(names, a.listFilter.Peek()) {
+		a.listFilter.Set(ListAllName)
+	}
+	if !slices.Contains(assign, a.addList.Peek()) {
+		a.addList.Set(ListInboxName)
+	}
+	if !slices.Contains(assign, a.editList.Peek()) {
+		a.editList.Set(ListInboxName)
+	}
+}
+
+// listIDFor 把清单名转成过滤值：全部清单返回 nil，收件箱返回 0，其余返回清单 ID。
+func (a *app) listIDFor(name string) *int64 {
+	if name == "" || name == ListAllName {
+		return nil
+	}
+	if name == ListInboxName {
+		id := int64(0)
+		return &id
+	}
+	for _, l := range a.lists.Peek() {
+		if l.Name == name {
+			id := l.ID
+			return &id
+		}
+	}
+	return nil
+}
+
+// assignListID 返回把任务指派到 name 时的 list_id；未知清单落回收件箱。
+func (a *app) assignListID(name string) int64 {
+	if id := a.listIDFor(name); id != nil {
+		return *id
+	}
+	return 0
+}
+
+// listNameByID 返回清单 ID 对应的名称，收件箱返回空串之外的值不会用于展示。
+func (a *app) listNameByID(id int64) string {
+	for _, l := range a.lists.Peek() {
+		if l.ID == id {
+			return l.Name
+		}
+	}
+	return ""
 }
 
 // view 组装主窗口界面，运行一次。
 func (a *app) view() {
 	a.ctx = ui.Current()
+
+	// 查看某个清单时，新任务默认加入该清单；仍可在新增区改选。
+	ui.Watch(func() string { return a.listFilter.Get() }, func(name, _ string) {
+		if name != ListAllName && name != ListInboxName {
+			a.addList.Set(name)
+		}
+	})
 
 	ui.Column().Style(page).Children(func() {
 		// 标题区：标题与日期紧凑成一组，右侧是设置入口。
@@ -368,6 +477,7 @@ func (a *app) view() {
 
 		a.addForm()
 		a.toolbar()
+		a.listsBar()
 		a.listArea()
 		a.footer()
 	})
@@ -387,6 +497,38 @@ func (a *app) view() {
 		"确定清除所有已完成任务吗？",
 		ui.AlertButton{Label: "取消", OnClick: func() { a.askClear.Set(false) }},
 		ui.AlertButton{Label: "清除", Destructive: true, OnClick: a.confirmClear},
+	)
+	// 新建 / 重命名清单。
+	ui.Dialog(a.askList, func(panel ui.Element) {
+		ui.Text(func() string {
+			if a.listEditID.Get() > 0 {
+				return "重命名清单"
+			}
+			return "新建清单"
+		}).Style(s.FontSize(18), s.FontWeight(s.Bold))
+		ui.Text("任务可以分别归入不同清单，全部清单视图会一并显示。").Style(muted)
+		ui.Divider()
+		ui.TextInput(a.listName).
+			Placeholder("例如：工作、家务、读书").
+			OnSubmit(a.saveList).
+			Label("清单名称").
+			Style(s.MinHeight(32))
+		ui.Show(func() bool { return a.listError.Get() != "" }, func() {
+			ui.Text(func() string { return a.listError.Get() }).Style(dangerText)
+		})
+		ui.Row().Style(s.Justify(s.End), s.Gap(8)).Children(func() {
+			ui.Button("取消").OnClick(func() { a.askList.Set(false); a.listError.Set("") })
+			ui.PrimaryButton("保存").OnClick(a.saveList)
+		})
+	})
+	// 删除清单确认。
+	ui.AlertDialog(a.askDeleteList,
+		"删除清单",
+		func() string {
+			return fmt.Sprintf("确定删除清单「%s」吗？其中的任务会移回收件箱。", a.listNameByID(a.deleteListID.Get()))
+		},
+		ui.AlertButton{Label: "取消", OnClick: func() { a.askDeleteList.Set(false) }},
+		ui.AlertButton{Label: "删除", Destructive: true, OnClick: a.confirmDeleteList},
 	)
 	// 设置：窗口关闭 / 最小化时是否隐藏到托盘。
 	ui.Dialog(a.askSettings, func(panel ui.Element) {
@@ -433,6 +575,9 @@ func (a *app) addForm() {
 			ui.Select(a.addPriority, priorityLabels).
 				Label("优先级").
 				Style(s.MinWidth(92), s.MaxHeight(32))
+			ui.Select(a.addList, a.assignOptions).
+				Label("清单").
+				Style(s.MinWidth(110), s.MaxHeight(32))
 			ui.TextInput(a.addNotes).
 				Placeholder("备注（可选）").
 				Label("备注").
@@ -446,6 +591,106 @@ func (a *app) addForm() {
 			ui.Text(func() string { return a.addError.Get() }).Style(dangerText)
 		})
 	})
+}
+
+// listsBar 渲染清单筛选与清单管理入口。
+func (a *app) listsBar() {
+	ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+		ui.Text("清单").Style(muted)
+		ui.Select(a.listFilter, a.listOptions).
+			Label("查看清单").
+			Style(s.Grow(1), s.MaxHeight(32))
+		ui.Button("新建清单").Style(footerButton).OnClick(func() { a.openListDialog(0) })
+		ui.Show(func() bool {
+			name := a.listFilter.Get()
+			return name != ListAllName && name != ListInboxName
+		}, func() {
+			ui.Button("重命名").Style(footerButton).OnClick(func() {
+				name := a.listFilter.Peek()
+				for _, l := range a.lists.Peek() {
+					if l.Name == name {
+						a.openListDialog(l.ID)
+						return
+					}
+				}
+			})
+			ui.Button("删除清单").Style(deleteAction).OnClick(func() {
+				if id := a.listIDFor(a.listFilter.Peek()); id != nil && *id != 0 {
+					a.deleteListID.Set(*id)
+					a.askDeleteList.Set(false)
+					a.askDeleteList.Set(true)
+				}
+			})
+		})
+	})
+}
+
+// openListDialog 打开新建（id 为 0）或重命名清单弹窗，并预填名称。
+func (a *app) openListDialog(id int64) {
+	a.listEditID.Set(id)
+	a.listError.Set("")
+	if id > 0 {
+		a.listName.Set(a.listNameByID(id))
+	} else {
+		a.listName.Set("")
+	}
+	a.askList.Set(false)
+	a.askList.Set(true)
+}
+
+// saveList 保存清单的新建或重命名。
+func (a *app) saveList() {
+	name := a.listName.Get()
+	if id := a.listEditID.Peek(); id > 0 {
+		old := a.listNameByID(id)
+		if _, err := a.store.RenameList(context.Background(), id, name); err != nil {
+			a.listError.Set(err.Error())
+			return
+		}
+		a.renameListSelection(old, name)
+	} else {
+		created, err := a.store.CreateList(context.Background(), name)
+		if err != nil {
+			a.listError.Set(err.Error())
+			return
+		}
+		// 新建后直接切到该清单，方便继续添加任务。
+		a.listFilter.Set(created.Name)
+	}
+	a.askList.Set(false)
+	a.listError.Set("")
+	a.reload()
+}
+
+// renameListSelection 让筛选、指派与编辑下拉跟随清单改名。
+func (a *app) renameListSelection(old, name string) {
+	if old == "" || old == name {
+		return
+	}
+	if a.listFilter.Peek() == old {
+		a.listFilter.Set(name)
+	}
+	if a.addList.Peek() == old {
+		a.addList.Set(name)
+	}
+	if a.editList.Peek() == old {
+		a.editList.Set(name)
+	}
+}
+
+// confirmDeleteList 删除清单，任务移回收件箱。
+func (a *app) confirmDeleteList() {
+	a.askDeleteList.Set(false)
+	id := a.deleteListID.Get()
+	if err := a.store.RemoveList(context.Background(), id); err != nil {
+		a.toastErr(err)
+		return
+	}
+	if cur := a.listIDFor(a.listFilter.Peek()); cur != nil && *cur == id {
+		a.listFilter.Set(ListAllName)
+	}
+	a.reload()
+	a.toast("清单已删除，任务已移回收件箱")
 }
 
 // toolbar 渲染搜索框与排序切换。
@@ -587,6 +832,9 @@ func (a *app) taskRow(it listItem, _ ui.ListRow) {
 				ui.Select(a.editPriority, priorityLabels).
 					Label("优先级").
 					Style(s.MinWidth(92), s.MaxHeight(32))
+				ui.Select(a.editList, a.assignOptions).
+					Label("清单").
+					Style(s.MinWidth(110), s.MaxHeight(32))
 			})
 			ui.TokenField(a.editTags, a.knownTags).
 				Placeholder("标签（回车添加）").
@@ -638,6 +886,14 @@ func (a *app) taskRow(it listItem, _ ui.ListRow) {
 						}
 					})
 				}
+				if t.ListName != "" {
+					ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+						ui.Text("清单 · " + t.ListName).
+							Label("查看清单：" + t.ListName).
+							Style(listChip).
+							OnClick(func() { a.listFilter.Set(t.ListName) })
+					})
+				}
 			})
 			ui.Row().Style(s.Gap(2), s.NoShrink(true), s.Align(s.Center)).Children(func() {
 				ui.Button("编辑").
@@ -667,6 +923,7 @@ func (a *app) addTask() {
 		Priority: priorityValue(a.addPriority.Peek()),
 		Notes:    a.addNotes.Get(),
 		Tags:     a.addTags.Peek(),
+		ListID:   a.assignListID(a.addList.Peek()),
 	}
 	task, err := a.store.AddTask(context.Background(), in)
 	if err != nil {
@@ -697,6 +954,15 @@ func (a *app) startEdit(t Task) {
 	a.editNotes.Set(t.Notes)
 	a.editPriority.Set(priorityLabel(t.Priority))
 	a.editTags.Set(slices.Clone(t.Tags))
+	if t.ListID != 0 {
+		if name := a.listNameByID(t.ListID); name != "" {
+			a.editList.Set(name)
+		} else {
+			a.editList.Set(ListInboxName)
+		}
+	} else {
+		a.editList.Set(ListInboxName)
+	}
 	if at, ok := parseDay(t.DueOn); ok {
 		a.editDueAt.Set(at)
 		a.editDueSet.Set(true)
@@ -714,6 +980,7 @@ func (a *app) saveEdit(id int64) {
 		Priority: priorityValue(a.editPriority.Peek()),
 		Notes:    a.editNotes.Get(),
 		Tags:     a.editTags.Peek(),
+		ListID:   a.assignListID(a.editList.Peek()),
 	}
 	if _, err := a.store.UpdateTask(context.Background(), id, in); err != nil {
 		a.editError.Set(err.Error())
@@ -828,6 +1095,9 @@ func (a *app) emptyText() string {
 	if a.tagFilter.Peek() != "" {
 		return "没有带该标签的任务"
 	}
+	if name := a.listFilter.Peek(); name != ListAllName && name != ListInboxName {
+		return "该清单暂无任务"
+	}
 	if a.scope.Peek() == 0 {
 		switch filters[a.filter.Peek()] {
 		case FilterActive:
@@ -855,6 +1125,9 @@ func (a *app) emptyHint() string {
 	}
 	if a.tagFilter.Peek() != "" {
 		return "点击上方「清除筛选」查看全部任务"
+	}
+	if name := a.listFilter.Peek(); name != ListAllName && name != ListInboxName {
+		return "在上方添加任务，或切换到「全部清单」"
 	}
 	if a.scope.Peek() == 0 {
 		switch filters[a.filter.Peek()] {
@@ -1072,6 +1345,11 @@ var (
 	)
 	tagChip = s.Of(
 		s.FontSize(11), s.TextColor(s.Palette.Accent),
+		s.Padding(1, 4), s.Radius(4), s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+	)
+	listChip = s.Of(
+		s.FontSize(11), s.TextColor(s.Palette.TextMuted),
 		s.Padding(1, 4), s.Radius(4), s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(s.Palette.SurfaceHover)),
 	)

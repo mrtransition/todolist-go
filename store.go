@@ -46,9 +46,23 @@ type Task struct {
 	Priority  string   `json:"priority"`
 	Notes     string   `json:"notes"`
 	Tags      []string `json:"tags"`
+	ListID    int64    `json:"listId"`   // 0 表示收件箱（tasks.list_id 为 NULL）
+	ListName  string   `json:"listName"` // 清单名，便于列表直接显示
 	CreatedAt string   `json:"createdAt"`
 	UpdatedAt string   `json:"updatedAt"`
 }
+
+// TaskList 是一个清单（项目）。收件箱是 list_id 为 NULL 的虚拟清单。
+type TaskList struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+// 保留的清单名：收件箱是虚拟清单，全部清单是筛选入口。
+const (
+	ListInboxName = "收件箱"
+	ListAllName   = "全部清单"
+)
 
 // 优先级取值。
 const (
@@ -70,6 +84,7 @@ type TaskInput struct {
 	Priority string
 	Notes    string
 	Tags     []string
+	ListID   int64 // 0 表示收件箱
 }
 
 // Stats 汇总未完成与已完成数量。
@@ -94,10 +109,11 @@ var ErrNotFound = errors.New("任务不存在")
 const (
 	// schemaVersion 是当前应用写入 PRAGMA user_version 的版本号。
 	// v1：基础表、索引与触发器；v2：due_on、priority、notes 三个可空列；
-	// v3：tags 与 task_tags 关联表（不改动 tasks，旧客户端无感）。
-	schemaVersion = 3
+	// v3：tags 与 task_tags 关联表（不改动 tasks，旧客户端无感）；
+	// v4：lists 表与 tasks.list_id 可空外键（旧客户端忽略该列）。
+	schemaVersion = 4
 
-	columns = "id, title, completed, due_on, priority, notes, created_at, updated_at"
+	columns = "id, title, completed, due_on, priority, notes, list_id, created_at, updated_at"
 	// 与 src/schema.sql 保持一致；Execute 一次只接受一条语句，故拆为多条。
 	sqlCreateTable = `CREATE TABLE IF NOT EXISTS tasks (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -127,7 +143,15 @@ const (
     tag_id  INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
     PRIMARY KEY (task_id, tag_id)
 )`
-	sqlIndexTaskTags  = `CREATE INDEX IF NOT EXISTS idx_task_tags_tag ON task_tags(tag_id)`
+	sqlIndexTaskTags = `CREATE INDEX IF NOT EXISTS idx_task_tags_tag ON task_tags(tag_id)`
+	sqlCreateLists   = `CREATE TABLE IF NOT EXISTS lists (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT    NOT NULL UNIQUE
+               CHECK (length(trim(name)) BETWEEN 1 AND 20),
+    created_at TEXT    NOT NULL
+               DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+)`
+	sqlIndexTaskList  = `CREATE INDEX IF NOT EXISTS idx_tasks_list_id ON tasks(list_id)`
 	sqlTriggerUpdated = `CREATE TRIGGER IF NOT EXISTS trg_tasks_updated_at
 AFTER UPDATE ON tasks
 FOR EACH ROW
@@ -255,6 +279,19 @@ func migrationStatements(ctx context.Context, db *sqlite.DB, version int) ([]sql
 			sqlIndexTaskTags,
 			`DELETE FROM task_tags WHERE task_id NOT IN (SELECT id FROM tasks)`,
 		), nil
+	case 4:
+		existing, err := tableColumns(ctx, db, "tasks")
+		if err != nil {
+			return nil, err
+		}
+		stmts := statements(sqlCreateLists)
+		if !existing["list_id"] {
+			stmts = append(stmts, sqlite.Statement{
+				SQL: `ALTER TABLE tasks ADD COLUMN list_id INTEGER REFERENCES lists(id) ON DELETE SET NULL`,
+			})
+		}
+		stmts = append(stmts, sqlite.Statement{SQL: sqlIndexTaskList})
+		return stmts, nil
 	default:
 		return nil, fmt.Errorf("未知的数据库迁移版本: %d", version)
 	}
@@ -404,7 +441,9 @@ func (in TaskInput) validate() (TaskInput, error) {
 	if err != nil {
 		return TaskInput{}, err
 	}
-	return TaskInput{Title: title, DueOn: due, Priority: priority, Notes: notes, Tags: tags}, nil
+	return TaskInput{
+		Title: title, DueOn: due, Priority: priority, Notes: notes, Tags: tags, ListID: in.ListID,
+	}, nil
 }
 
 // List 返回按筛选条件的任务，按创建时间倒序（与需求规格说明书 9.2 一致）。
@@ -436,7 +475,38 @@ func (s *TaskStore) List(ctx context.Context, filter Filter) ([]Task, error) {
 	if err := s.attachTags(ctx, tasks); err != nil {
 		return nil, err
 	}
+	if err := s.attachLists(ctx, tasks); err != nil {
+		return nil, err
+	}
 	return tasks, nil
+}
+
+// attachLists 为列表中的任务补上清单名。
+func (s *TaskStore) attachLists(ctx context.Context, tasks []Task) error {
+	need := false
+	for _, t := range tasks {
+		if t.ListID != 0 {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return nil
+	}
+	lists, err := s.Lists(ctx)
+	if err != nil {
+		return err
+	}
+	byID := make(map[int64]string, len(lists))
+	for _, l := range lists {
+		byID[l.ID] = l.Name
+	}
+	for i := range tasks {
+		if tasks[i].ListID != 0 {
+			tasks[i].ListName = byID[tasks[i].ListID]
+		}
+	}
+	return nil
 }
 
 // attachTags 为列表中的任务补上标签（按名称排序）。
@@ -482,6 +552,124 @@ func (s *TaskStore) Tags(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
+// Lists 返回全部清单，按名称排序。
+func (s *TaskStore) Lists(ctx context.Context) ([]TaskList, error) {
+	rows, err := s.db.Query(ctx, "SELECT id, name FROM lists ORDER BY name")
+	if err != nil {
+		return nil, fmt.Errorf("查询清单失败: %w", err)
+	}
+	out := make([]TaskList, 0, len(rows.Values))
+	for _, v := range rows.Values {
+		if len(v) != 2 {
+			continue
+		}
+		out = append(out, TaskList{ID: asInt64(v[0]), Name: asString(v[1])})
+	}
+	return out, nil
+}
+
+// validateListName 校验清单名：去空格后 1～20 字符，且不能占用保留名。
+func validateListName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", errors.New("清单名称不能为空")
+	}
+	if utf8.RuneCountInString(name) > maxTagLen {
+		return "", fmt.Errorf("清单名称不能超过 %d 个字符", maxTagLen)
+	}
+	if name == ListInboxName || name == ListAllName {
+		return "", fmt.Errorf("「%s」是保留名称", name)
+	}
+	return name, nil
+}
+
+// CreateList 新建清单并返回它。
+func (s *TaskStore) CreateList(ctx context.Context, name string) (TaskList, error) {
+	name, err := validateListName(name)
+	if err != nil {
+		return TaskList{}, err
+	}
+	if exists, err := s.listExists(ctx, name); err != nil {
+		return TaskList{}, err
+	} else if exists {
+		return TaskList{}, fmt.Errorf("清单「%s」已存在", name)
+	}
+	res, err := s.db.Execute(ctx, "INSERT INTO lists (name) VALUES (?)", name)
+	if err != nil {
+		return TaskList{}, fmt.Errorf("新建清单失败: %w", err)
+	}
+	return TaskList{ID: res.LastInsertID, Name: name}, nil
+}
+
+// RenameList 重命名清单。
+func (s *TaskStore) RenameList(ctx context.Context, id int64, name string) (TaskList, error) {
+	name, err := validateListName(name)
+	if err != nil {
+		return TaskList{}, err
+	}
+	if exists, err := s.listExistsExcept(ctx, name, id); err != nil {
+		return TaskList{}, err
+	} else if exists {
+		return TaskList{}, fmt.Errorf("清单「%s」已存在", name)
+	}
+	res, err := s.db.Execute(ctx, "UPDATE lists SET name = ? WHERE id = ?", name, id)
+	if err != nil {
+		return TaskList{}, fmt.Errorf("重命名清单失败: %w", err)
+	}
+	if res.Changes == 0 {
+		return TaskList{}, ErrNotFound
+	}
+	return TaskList{ID: id, Name: name}, nil
+}
+
+// RemoveList 删除清单，其中的任务移回收件箱。
+func (s *TaskStore) RemoveList(ctx context.Context, id int64) error {
+	results, err := s.db.Transaction(ctx, []sqlite.Statement{
+		{SQL: "UPDATE tasks SET list_id = NULL WHERE list_id = ?", Args: []any{id}},
+		{SQL: "DELETE FROM lists WHERE id = ?", Args: []any{id}},
+	})
+	if err != nil {
+		return fmt.Errorf("删除清单失败: %w", err)
+	}
+	if len(results) != 2 || results[1].Changes == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// listExists 报告名称是否已被占用。
+func (s *TaskStore) listExists(ctx context.Context, name string) (bool, error) {
+	rows, err := s.db.Query(ctx, "SELECT 1 FROM lists WHERE name = ?", name)
+	if err != nil {
+		return false, fmt.Errorf("查询清单失败: %w", err)
+	}
+	return len(rows.Values) > 0, nil
+}
+
+// listExistsExcept 报告除 id 外是否已有同名清单。
+func (s *TaskStore) listExistsExcept(ctx context.Context, name string, id int64) (bool, error) {
+	rows, err := s.db.Query(ctx, "SELECT 1 FROM lists WHERE name = ? AND id <> ?", name, id)
+	if err != nil {
+		return false, fmt.Errorf("查询清单失败: %w", err)
+	}
+	return len(rows.Values) > 0, nil
+}
+
+// requireList 确认清单存在；0 表示收件箱，永远合法。
+func (s *TaskStore) requireList(ctx context.Context, id int64) error {
+	if id == 0 {
+		return nil
+	}
+	rows, err := s.db.Query(ctx, "SELECT 1 FROM lists WHERE id = ?", id)
+	if err != nil {
+		return fmt.Errorf("查询清单失败: %w", err)
+	}
+	if len(rows.Values) == 0 {
+		return errors.New("清单不存在")
+	}
+	return nil
+}
+
 // setTags 用 tags 替换任务的标签关联，标签本身不存在时创建。
 func (s *TaskStore) setTags(ctx context.Context, id int64, tags []string) error {
 	stmts := []sqlite.Statement{{SQL: "DELETE FROM task_tags WHERE task_id = ?", Args: []any{id}}}
@@ -511,9 +699,12 @@ func (s *TaskStore) AddTask(ctx context.Context, in TaskInput) (Task, error) {
 	if err != nil {
 		return Task{}, err
 	}
-	res, err := s.db.Execute(ctx, `INSERT INTO tasks (title, due_on, priority, notes)
-		VALUES (?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''))`,
-		in.Title, in.DueOn, in.Priority, in.Notes)
+	if err := s.requireList(ctx, in.ListID); err != nil {
+		return Task{}, err
+	}
+	res, err := s.db.Execute(ctx, `INSERT INTO tasks (title, due_on, priority, notes, list_id)
+		VALUES (?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, 0))`,
+		in.Title, in.DueOn, in.Priority, in.Notes, in.ListID)
 	if err != nil {
 		return Task{}, fmt.Errorf("保存任务失败: %w", err)
 	}
@@ -531,10 +722,14 @@ func (s *TaskStore) UpdateTask(ctx context.Context, id int64, in TaskInput) (Tas
 	if err != nil {
 		return Task{}, err
 	}
+	if err := s.requireList(ctx, in.ListID); err != nil {
+		return Task{}, err
+	}
 	res, err := s.db.Execute(ctx, `UPDATE tasks
-		SET title = ?, due_on = NULLIF(?, ''), priority = NULLIF(?, ''), notes = NULLIF(?, '')
+		SET title = ?, due_on = NULLIF(?, ''), priority = NULLIF(?, ''), notes = NULLIF(?, ''),
+			list_id = NULLIF(?, 0)
 		WHERE id = ?`,
-		in.Title, in.DueOn, in.Priority, in.Notes, id)
+		in.Title, in.DueOn, in.Priority, in.Notes, in.ListID, id)
 	if err != nil {
 		return Task{}, fmt.Errorf("更新任务失败: %w", err)
 	}
@@ -555,13 +750,18 @@ func (s *TaskStore) Restore(ctx context.Context, t Task) (Task, error) {
 	if err != nil {
 		return Task{}, err
 	}
+	// 撤销期间清单可能已被删除：回落到收件箱，而不是让恢复失败。
+	listID := t.ListID
+	if err := s.requireList(ctx, listID); err != nil {
+		listID = 0
+	}
 	completed := 0
 	if t.Completed {
 		completed = 1
 	}
-	_, err = s.db.Execute(ctx, `INSERT INTO tasks (id, title, completed, due_on, priority, notes, created_at, updated_at)
-		VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), ?, ?)`,
-		t.ID, in.Title, completed, in.DueOn, in.Priority, in.Notes, t.CreatedAt, t.UpdatedAt)
+	_, err = s.db.Execute(ctx, `INSERT INTO tasks (id, title, completed, due_on, priority, notes, list_id, created_at, updated_at)
+		VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, 0), ?, ?)`,
+		t.ID, in.Title, completed, in.DueOn, in.Priority, in.Notes, listID, t.CreatedAt, t.UpdatedAt)
 	if err != nil {
 		return Task{}, fmt.Errorf("恢复任务失败: %w", err)
 	}
@@ -782,12 +982,21 @@ func (s *TaskStore) get(ctx context.Context, id int64) (Task, error) {
 			t.Tags = append(t.Tags, asString(v[0]))
 		}
 	}
+	if t.ListID != 0 {
+		lists, err := s.db.Query(ctx, "SELECT name FROM lists WHERE id = ?", t.ListID)
+		if err != nil {
+			return Task{}, fmt.Errorf("查询清单失败: %w", err)
+		}
+		if len(lists.Values) > 0 && len(lists.Values[0]) == 1 {
+			t.ListName = asString(lists.Values[0][0])
+		}
+	}
 	return t, nil
 }
 
 // taskFromRow 把一行查询结果转成 Task。
 func taskFromRow(v []any) (Task, error) {
-	if len(v) != 8 {
+	if len(v) != 9 {
 		return Task{}, fmt.Errorf("任务记录字段数异常: %d", len(v))
 	}
 	return Task{
@@ -797,8 +1006,9 @@ func taskFromRow(v []any) (Task, error) {
 		DueOn:     asString(v[3]),
 		Priority:  asString(v[4]),
 		Notes:     asString(v[5]),
-		CreatedAt: asString(v[6]),
-		UpdatedAt: asString(v[7]),
+		ListID:    asInt64(v[6]),
+		CreatedAt: asString(v[7]),
+		UpdatedAt: asString(v[8]),
 	}, nil
 }
 

@@ -370,11 +370,11 @@ func TestMigrateLegacySchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cols["due_on"] || !cols["priority"] || !cols["notes"] {
+	if !cols["due_on"] || !cols["priority"] || !cols["notes"] || !cols["list_id"] {
 		t.Errorf("新列缺失: %v", cols)
 	}
 	// v3 的关联表也应就绪。
-	for _, table := range []string{"tags", "task_tags"} {
+	for _, table := range []string{"tags", "task_tags", "lists"} {
 		rows, err := st2.db.Query(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", table)
 		if err != nil || len(rows.Values) != 1 {
 			t.Errorf("缺少表 %s: %v", table, err)
@@ -489,6 +489,107 @@ func TestRotateBackup(t *testing.T) {
 	got, _ := restored.List(ctx, FilterAll)
 	if len(got) != 1 || got[0].Title != "备份任务" {
 		t.Errorf("快照内容不完整: %v", got)
+	}
+}
+
+func TestLists(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	work, err := st.CreateList(ctx, "工作")
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, err := st.CreateList(ctx, " 家务 ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if home.Name != "家务" {
+		t.Errorf("清单名未去空格: %q", home.Name)
+	}
+	if _, err := st.CreateList(ctx, "工作"); err == nil {
+		t.Error("重名清单应被拒绝")
+	}
+	if _, err := st.CreateList(ctx, ListInboxName); err == nil {
+		t.Error("保留名应被拒绝")
+	}
+	if _, err := st.CreateList(ctx, strings.Repeat("长", 21)); err == nil {
+		t.Error("超长清单名应被拒绝")
+	}
+	lists, err := st.Lists(ctx)
+	if err != nil || len(lists) != 2 {
+		t.Fatalf("清单 = %+v, %v", lists, err)
+	}
+
+	// 任务归属清单，列表带出清单名；收件箱 list_id 为 0。
+	a, err := st.AddTask(ctx, TaskInput{Title: "写周报", ListID: work.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.ListID != work.ID || a.ListName != "工作" {
+		t.Errorf("任务清单 = %d/%q", a.ListID, a.ListName)
+	}
+	b, err := st.AddTask(ctx, TaskInput{Title: "买牛奶"})
+	if err != nil || b.ListID != 0 || b.ListName != "" {
+		t.Errorf("默认应在收件箱: %+v, %v", b, err)
+	}
+	if _, err := st.AddTask(ctx, TaskInput{Title: "幽灵", ListID: 9999}); err == nil {
+		t.Error("不存在的清单应被拒绝")
+	}
+
+	// 更新任务清单。
+	updated, err := st.UpdateTask(ctx, b.ID, TaskInput{Title: "买牛奶", ListID: home.ID})
+	if err != nil || updated.ListID != home.ID {
+		t.Errorf("更新清单失败: %+v, %v", updated, err)
+	}
+
+	// 重命名影响任务列表显示。
+	if _, err := st.RenameList(ctx, home.ID, "生活"); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := st.List(ctx, FilterAll)
+	for _, task := range list {
+		if task.ID == b.ID && task.ListName != "生活" {
+			t.Errorf("改名后任务清单名 = %q", task.ListName)
+		}
+	}
+
+	// 删除清单：任务移回收件箱，清单消失。
+	if err := st.RemoveList(ctx, home.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.get(ctx, b.ID)
+	if err != nil || got.ListID != 0 {
+		t.Errorf("删除清单后应回收件箱: %+v, %v", got, err)
+	}
+	if lists, _ := st.Lists(ctx); len(lists) != 1 || lists[0].ID != work.ID {
+		t.Errorf("剩余清单 = %+v", lists)
+	}
+}
+
+func TestRestoreMissingListFallsBackToInbox(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	list, err := st.CreateList(ctx, "临时")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := st.AddTask(ctx, TaskInput{Title: "随清单消失", ListID: list.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Remove(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RemoveList(ctx, list.ID); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := st.Restore(ctx, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.ListID != 0 {
+		t.Errorf("清单已删除时应回收件箱, got %d", restored.ListID)
 	}
 }
 

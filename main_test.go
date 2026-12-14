@@ -489,6 +489,102 @@ func TestTagFilter(t *testing.T) {
 	}
 }
 
+func TestCreateListThroughView(t *testing.T) {
+	a := newTestApp(t)
+	tt := ui.NewTester(a.view, 480, 640)
+
+	if err := tt.Click("新建清单"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("清单名称"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("工作")
+	if err := tt.Click("保存"); err != nil {
+		t.Fatal(err)
+	}
+	lists, err := a.store.Lists(context.Background())
+	if err != nil || len(lists) != 1 || lists[0].Name != "工作" {
+		t.Fatalf("清单未创建: %+v, %v", lists, err)
+	}
+	if a.listFilter.Peek() != "工作" {
+		t.Errorf("新建后应切换到新清单, got %q", a.listFilter.Peek())
+	}
+
+	// 在该清单视图下新增任务，默认归入该清单。
+	if err := tt.Click("新任务标题"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("写周报")
+	tt.Key(0, ui.KeyEnter)
+	got, err := a.store.List(context.Background(), FilterAll)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("任务未创建: %+v, %v", got, err)
+	}
+	if got[0].ListID != lists[0].ID || got[0].ListName != "工作" {
+		t.Errorf("任务应归入工作清单: %+v", got[0])
+	}
+
+	// 切换到收件箱后，工作清单的任务不应显示。
+	if err := tt.Click("查看清单"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click(ListInboxName); err != nil {
+		t.Fatal(err)
+	}
+	if items := a.shown.Peek(); len(items) != 0 {
+		t.Errorf("收件箱视图应为空, got %+v", items)
+	}
+	// 切回全部清单可见。
+	if err := tt.Click("查看清单"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click(ListAllName); err != nil {
+		t.Fatal(err)
+	}
+	if items := a.shown.Peek(); len(items) != 2 { // 1 个分组标题 + 1 个任务
+		t.Errorf("全部清单应显示任务, got %+v", items)
+	}
+}
+
+func TestDeleteListThroughView(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	list, err := a.store.CreateList(ctx, "工作")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := a.store.AddTask(ctx, TaskInput{Title: "写周报", ListID: list.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.reload()
+	tt := ui.NewTester(a.view, 480, 640)
+
+	if err := tt.Click("查看清单"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("工作"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("删除清单"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("删除"); err != nil {
+		t.Fatal(err)
+	}
+	if lists, _ := a.store.Lists(ctx); len(lists) != 0 {
+		t.Errorf("清单应已删除: %+v", lists)
+	}
+	got, err := a.store.get(ctx, task.ID)
+	if err != nil || got.ListID != 0 {
+		t.Errorf("任务应移回收件箱: %+v, %v", got, err)
+	}
+	if a.listFilter.Peek() != ListAllName {
+		t.Errorf("删除后应回到全部清单, got %q", a.listFilter.Peek())
+	}
+}
+
 func TestBuildList(t *testing.T) {
 	today := "2026-01-10"
 	tasks := []Task{
@@ -568,6 +664,25 @@ func TestBuildList(t *testing.T) {
 	items = buildList(tagged, listOptions{Filter: FilterAll, Search: "生活", SortMode: sortLabels[0], Scope: 1, Today: today})
 	if len(items) != 2 || items[1].Task.ID != 2 {
 		t.Errorf("按标签搜索 = %+v", items)
+	}
+
+	// 清单筛选：跨清单（nil）/ 收件箱（0）/ 指定清单。
+	listed := append([]Task(nil), tasks...)
+	listed[0].ListID, listed[0].ListName = 7, "工作"
+	listed[1].ListID, listed[1].ListName = 8, "生活"
+	inbox := int64(0)
+	work := int64(7)
+	items = buildList(listed, listOptions{Filter: FilterAll, List: &inbox, SortMode: sortLabels[0], Scope: 1, Today: today})
+	if len(items) != 5 { // 3 个无清单任务 + 2 个分组标题
+		t.Errorf("收件箱筛选 = %+v", items)
+	}
+	items = buildList(listed, listOptions{Filter: FilterAll, List: &work, SortMode: sortLabels[0], Scope: 1, Today: today})
+	if len(items) != 2 || items[1].Task.ID != 1 {
+		t.Errorf("指定清单筛选 = %+v", items)
+	}
+	items = buildList(listed, listOptions{Filter: FilterAll, SortMode: sortLabels[0], Scope: 1, Today: today})
+	if len(items) != 9 { // 5 个任务 + 4 个分组标题
+		t.Errorf("跨清单视图 = %+v", items)
 	}
 
 	// 已完成筛选。
