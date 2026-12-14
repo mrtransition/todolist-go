@@ -271,6 +271,10 @@ func TestViewClearCompleted(t *testing.T) {
 	if err := tt.Click("切换完成状态：买牛奶"); err != nil {
 		t.Fatal(err)
 	}
+	// 清除属于低频维护操作，放在「管理」中。
+	if err := tt.Click("管理"); err != nil {
+		t.Fatal(err)
+	}
 	if err := tt.Click("清除已完成"); err != nil {
 		t.Fatal(err)
 	}
@@ -345,6 +349,9 @@ func TestScopeTodayHidesFuture(t *testing.T) {
 	}
 	if !tt.HasText("无日期任务") {
 		t.Errorf("今日视图应保留无日期任务, texts %q", tt.Texts())
+	}
+	if err := tt.Click("管理"); err != nil {
+		t.Fatal(err)
 	}
 	if err := tt.Click("所有日期"); err != nil {
 		t.Fatal(err)
@@ -493,6 +500,9 @@ func TestCreateListThroughView(t *testing.T) {
 	a := newTestApp(t)
 	tt := ui.NewTester(a.view, 480, 640)
 
+	if err := tt.Click("管理"); err != nil {
+		t.Fatal(err)
+	}
 	if err := tt.Click("新建清单"); err != nil {
 		t.Fatal(err)
 	}
@@ -567,7 +577,10 @@ func TestDeleteListThroughView(t *testing.T) {
 	if err := tt.Click("工作"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("删除清单"); err != nil {
+	if err := tt.Click("管理"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("删除当前清单"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Click("删除"); err != nil {

@@ -116,6 +116,10 @@ type app struct {
 	minimizeToTray *ui.Signal[bool]
 	tray           *mygo.Tray
 	quitting       bool // 正在退出：关闭窗口不再隐藏到托盘
+
+	// 日常区与维护区的分离：高级新增字段折叠，范围/排序/清单管理放进「管理」弹窗。
+	showFields *ui.Signal[bool] // 是否展开新增任务的高级字段
+	manage     *ui.Signal[bool] // 管理弹窗
 }
 
 // 设置项键名与默认值。
@@ -172,6 +176,8 @@ func newApp(store *TaskStore) *app {
 		askSettings:    ui.NewSignal(false),
 		closeToTray:    ui.NewSignal(settingBool(store, settingCloseToTray, defaultCloseToTray)),
 		minimizeToTray: ui.NewSignal(settingBool(store, settingMinimizeToTray, defaultMinimizeToTray)),
+		showFields:     ui.NewSignal(false),
+		manage:         ui.NewSignal(false),
 	}
 	if tags, err := store.Tags(context.Background()); err == nil {
 		a.knownTags.Set(tags)
@@ -470,14 +476,18 @@ func (a *app) view() {
 					return line
 				}).Style(muted)
 			})
-			ui.Button("设置").
-				Style(headerButton).
-				OnClick(func() { a.askSettings.Set(true) })
+			ui.Row().Style(s.Gap(6), s.NoShrink(true)).Children(func() {
+				ui.Button("管理").
+					Style(headerButton).
+					OnClick(func() { a.manage.Set(true) })
+				ui.Button("设置").
+					Style(headerButton).
+					OnClick(func() { a.askSettings.Set(true) })
+			})
 		})
 
 		a.addForm()
 		a.toolbar()
-		a.listsBar()
 		a.listArea()
 		a.footer()
 	})
@@ -498,6 +508,70 @@ func (a *app) view() {
 		ui.AlertButton{Label: "取消", OnClick: func() { a.askClear.Set(false) }},
 		ui.AlertButton{Label: "清除", Destructive: true, OnClick: a.confirmClear},
 	)
+	// 管理：日期范围、排序、清单维护与清理等低频操作集中在这里。
+	ui.Dialog(a.manage, func(panel ui.Element) {
+		ui.Text("管理").Style(s.FontSize(18), s.FontWeight(s.Bold))
+		ui.Text("低频操作集中在此，日常列表保持清爽。").Style(muted)
+		ui.Divider()
+		ui.Column().Style(s.Gap(16)).Children(func() {
+			ui.Column().Style(s.Gap(6)).Children(func() {
+				ui.Text("日期范围").Style(settingHint)
+				ui.Segmented(a.scope, scopes...).Label("日期范围")
+			})
+			ui.Column().Style(s.Gap(6)).Children(func() {
+				ui.Text("排序").Style(settingHint)
+				ui.Select(a.sortMode, sortLabels).
+					Label("排序").
+					Style(s.MaxWidth(160), s.MaxHeight(32))
+			})
+			ui.Column().Style(s.Gap(6)).Children(func() {
+				ui.Text("清单").Style(settingHint)
+				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+					ui.Button("新建清单").Style(footerButton).OnClick(func() {
+						a.manage.Set(false)
+						a.openListDialog(0)
+					})
+					ui.Show(func() bool {
+						name := a.listFilter.Get()
+						return name != ListAllName && name != ListInboxName
+					}, func() {
+						ui.Button("重命名当前清单").Style(footerButton).OnClick(func() {
+							name := a.listFilter.Peek()
+							for _, l := range a.lists.Peek() {
+								if l.Name == name {
+									a.manage.Set(false)
+									a.openListDialog(l.ID)
+									return
+								}
+							}
+						})
+						ui.Button("删除当前清单").Style(deleteAction).OnClick(func() {
+							if id := a.listIDFor(a.listFilter.Peek()); id != nil && *id != 0 {
+								a.manage.Set(false)
+								a.deleteListID.Set(*id)
+								a.askDeleteList.Set(false)
+								a.askDeleteList.Set(true)
+							}
+						})
+					})
+				})
+			})
+			ui.Divider()
+			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.Button("清除已完成").
+					Style(footerButton).
+					Disabled(func() bool { return a.completed.Get() == 0 }).
+					OnClick(func() { a.manage.Set(false); a.askClear.Set(false); a.askClear.Set(true) })
+				ui.Spacer()
+				ui.Text(func() string {
+					return fmt.Sprintf("已完成 %d 项", a.completed.Get())
+				}).Style(settingHint)
+			})
+		})
+		ui.Row().Style(s.Justify(s.End)).Children(func() {
+			ui.PrimaryButton("完成").OnClick(func() { a.manage.Set(false) })
+		})
+	})
 	// 新建 / 重命名清单。
 	ui.Dialog(a.askList, func(panel ui.Element) {
 		ui.Text(func() string {
@@ -559,7 +633,7 @@ func (a *app) view() {
 	})
 }
 
-// addForm 渲染新增区：标题、可选日期/优先级/备注与校验提示。
+// addForm 渲染新增区：默认只有标题一行，可选字段按需展开。
 func (a *app) addForm() {
 	ui.Column().Style(s.Gap(6)).Children(func() {
 		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
@@ -571,56 +645,38 @@ func (a *app) addForm() {
 			ui.PrimaryButton("添加").Style(addButton).OnClick(a.addTask)
 		})
 		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-			duePicker(a.addDueAt, a.addDueSet, "截止日期")
-			ui.Select(a.addPriority, priorityLabels).
-				Label("优先级").
-				Style(s.MinWidth(92), s.MaxHeight(32))
-			ui.Select(a.addList, a.assignOptions).
-				Label("清单").
-				Style(s.MinWidth(110), s.MaxHeight(32))
-			ui.TextInput(a.addNotes).
-				Placeholder("备注（可选）").
-				Label("备注").
-				Style(s.Grow(1), s.MinHeight(32))
+			ui.Button(func() string {
+				if a.showFields.Get() {
+					return "收起选项"
+				}
+				return "更多选项"
+			}).Style(footerButton).OnClick(func() { a.showFields.Set(!a.showFields.Peek()) })
+			ui.Show(func() bool { return !a.showFields.Get() }, func() {
+				ui.Text("截止日期、优先级、清单、备注与标签").
+					Style(settingHint)
+			})
 		})
-		ui.TokenField(a.addTags, a.knownTags).
-			Placeholder("标签（回车添加，可留空）").
-			Label("标签").
-			Style(s.MinHeight(32))
+		ui.Show(func() bool { return a.showFields.Get() }, func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				duePicker(a.addDueAt, a.addDueSet, "截止日期")
+				ui.Select(a.addPriority, priorityLabels).
+					Label("优先级").
+					Style(s.MinWidth(92), s.MaxHeight(32))
+				ui.Select(a.addList, a.assignOptions).
+					Label("清单").
+					Style(s.MinWidth(110), s.MaxHeight(32))
+				ui.TextInput(a.addNotes).
+					Placeholder("备注（可选）").
+					Label("备注").
+					Style(s.Grow(1), s.MinHeight(32))
+			})
+			ui.TokenField(a.addTags, a.knownTags).
+				Placeholder("标签（回车添加，可留空）").
+				Label("标签").
+				Style(s.MinHeight(32))
+		})
 		ui.Show(func() bool { return a.addError.Get() != "" }, func() {
 			ui.Text(func() string { return a.addError.Get() }).Style(dangerText)
-		})
-	})
-}
-
-// listsBar 渲染清单筛选与清单管理入口。
-func (a *app) listsBar() {
-	ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-		ui.Text("清单").Style(muted)
-		ui.Select(a.listFilter, a.listOptions).
-			Label("查看清单").
-			Style(s.Grow(1), s.MaxHeight(32))
-		ui.Button("新建清单").Style(footerButton).OnClick(func() { a.openListDialog(0) })
-		ui.Show(func() bool {
-			name := a.listFilter.Get()
-			return name != ListAllName && name != ListInboxName
-		}, func() {
-			ui.Button("重命名").Style(footerButton).OnClick(func() {
-				name := a.listFilter.Peek()
-				for _, l := range a.lists.Peek() {
-					if l.Name == name {
-						a.openListDialog(l.ID)
-						return
-					}
-				}
-			})
-			ui.Button("删除清单").Style(deleteAction).OnClick(func() {
-				if id := a.listIDFor(a.listFilter.Peek()); id != nil && *id != 0 {
-					a.deleteListID.Set(*id)
-					a.askDeleteList.Set(false)
-					a.askDeleteList.Set(true)
-				}
-			})
 		})
 	})
 }
@@ -693,26 +749,22 @@ func (a *app) confirmDeleteList() {
 	a.toast("清单已删除，任务已移回收件箱")
 }
 
-// toolbar 渲染搜索框与排序切换。
+// toolbar 渲染搜索框与清单切换。
 func (a *app) toolbar() {
 	ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 		ui.SearchField(a.search).
-			Placeholder("搜索任务标题").
+			Placeholder("搜索任务标题或标签").
 			Label("搜索任务").
 			Style(s.Grow(1), s.MinHeight(32))
-		ui.Select(a.sortMode, sortLabels).
-			Label("排序").
+		ui.Select(a.listFilter, a.listOptions).
+			Label("查看清单").
 			Style(s.MinWidth(120), s.MaxHeight(32))
 	})
 }
 
-// listArea 渲染筛选行与任务列表卡片。
+// listArea 渲染状态筛选行与任务列表卡片。
 func (a *app) listArea() {
-	// 日期范围与状态筛选同一行，节省纵向空间。
 	ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-		ui.Segmented(a.scope, scopes...).
-			Label("日期范围").
-			Style(s.NoShrink(true))
 		ui.Segmented(a.filter, "全部", "未完成", "已完成").
 			FillEqually().
 			Style(s.Grow(1)).
@@ -750,15 +802,12 @@ func (a *app) listArea() {
 	})
 }
 
-// footer 渲染底部统计与清除操作。
+// footer 渲染底部统计。
 func (a *app) footer() {
 	ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 		ui.Textf("还有 %d 项未完成", a.active).Style(muted)
 		ui.Spacer()
-		ui.Button("清除已完成").
-			Style(footerButton).
-			Disabled(func() bool { return a.completed.Get() == 0 }).
-			OnClick(func() { a.askClear.Set(false); a.askClear.Set(true) })
+		ui.Text("范围、排序与清单管理在「管理」中").Style(settingHint)
 	})
 }
 
