@@ -48,8 +48,12 @@ type Task struct {
 	Tags      []string `json:"tags"`
 	ListID    int64    `json:"listId"`   // 0 表示收件箱（tasks.list_id 为 NULL）
 	ListName  string   `json:"listName"` // 清单名，便于列表直接显示
-	CreatedAt string   `json:"createdAt"`
-	UpdatedAt string   `json:"updatedAt"`
+	ParentID  int64    `json:"parentId"` // 0 表示顶层任务，否则为父任务 ID
+	// SubtaskTotal/SubtaskDone 是派生的子任务计数，不写入数据库。
+	SubtaskTotal int    `json:"subtaskTotal"`
+	SubtaskDone  int    `json:"subtaskDone"`
+	CreatedAt    string `json:"createdAt"`
+	UpdatedAt    string `json:"updatedAt"`
 }
 
 // TaskList 是一个清单（项目）。收件箱是 list_id 为 NULL 的虚拟清单。
@@ -85,6 +89,7 @@ type TaskInput struct {
 	Notes    string
 	Tags     []string
 	ListID   int64 // 0 表示收件箱
+	ParentID int64 // 0 表示顶层任务
 }
 
 // Stats 汇总未完成与已完成数量。
@@ -110,10 +115,11 @@ const (
 	// schemaVersion 是当前应用写入 PRAGMA user_version 的版本号。
 	// v1：基础表、索引与触发器；v2：due_on、priority、notes 三个可空列；
 	// v3：tags 与 task_tags 关联表（不改动 tasks，旧客户端无感）；
-	// v4：lists 表与 tasks.list_id 可空外键（旧客户端忽略该列）。
-	schemaVersion = 4
+	// v4：lists 表与 tasks.list_id 可空外键（旧客户端忽略该列）；
+	// v5：tasks.parent_id 可空自引用（子任务，旧客户端忽略该列）。
+	schemaVersion = 5
 
-	columns = "id, title, completed, due_on, priority, notes, list_id, created_at, updated_at"
+	columns = "id, title, completed, due_on, priority, notes, list_id, parent_id, created_at, updated_at"
 	// 与 src/schema.sql 保持一致；Execute 一次只接受一条语句，故拆为多条。
 	sqlCreateTable = `CREATE TABLE IF NOT EXISTS tasks (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -151,8 +157,9 @@ const (
     created_at TEXT    NOT NULL
                DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 )`
-	sqlIndexTaskList  = `CREATE INDEX IF NOT EXISTS idx_tasks_list_id ON tasks(list_id)`
-	sqlTriggerUpdated = `CREATE TRIGGER IF NOT EXISTS trg_tasks_updated_at
+	sqlIndexTaskList   = `CREATE INDEX IF NOT EXISTS idx_tasks_list_id ON tasks(list_id)`
+	sqlIndexTaskParent = `CREATE INDEX IF NOT EXISTS idx_tasks_parent_id ON tasks(parent_id)`
+	sqlTriggerUpdated  = `CREATE TRIGGER IF NOT EXISTS trg_tasks_updated_at
 AFTER UPDATE ON tasks
 FOR EACH ROW
 BEGIN
@@ -291,6 +298,19 @@ func migrationStatements(ctx context.Context, db *sqlite.DB, version int) ([]sql
 			})
 		}
 		stmts = append(stmts, sqlite.Statement{SQL: sqlIndexTaskList})
+		return stmts, nil
+	case 5:
+		existing, err := tableColumns(ctx, db, "tasks")
+		if err != nil {
+			return nil, err
+		}
+		var stmts []sqlite.Statement
+		if !existing["parent_id"] {
+			stmts = append(stmts, sqlite.Statement{
+				SQL: `ALTER TABLE tasks ADD COLUMN parent_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE`,
+			})
+		}
+		stmts = append(stmts, sqlite.Statement{SQL: sqlIndexTaskParent})
 		return stmts, nil
 	default:
 		return nil, fmt.Errorf("未知的数据库迁移版本: %d", version)
@@ -442,7 +462,7 @@ func (in TaskInput) validate() (TaskInput, error) {
 		return TaskInput{}, err
 	}
 	return TaskInput{
-		Title: title, DueOn: due, Priority: priority, Notes: notes, Tags: tags, ListID: in.ListID,
+		Title: title, DueOn: due, Priority: priority, Notes: notes, Tags: tags, ListID: in.ListID, ParentID: in.ParentID,
 	}, nil
 }
 
@@ -478,7 +498,34 @@ func (s *TaskStore) List(ctx context.Context, filter Filter) ([]Task, error) {
 	if err := s.attachLists(ctx, tasks); err != nil {
 		return nil, err
 	}
+	attachSubtaskCounts(tasks)
 	return tasks, nil
+}
+
+// attachSubtaskCounts 汇总每个父任务的直接子任务总数与已完成数。
+func attachSubtaskCounts(tasks []Task) {
+	type counts struct{ total, done int }
+	byParent := make(map[int64]*counts)
+	for _, t := range tasks {
+		if t.ParentID == 0 {
+			continue
+		}
+		c := byParent[t.ParentID]
+		if c == nil {
+			c = &counts{}
+			byParent[t.ParentID] = c
+		}
+		c.total++
+		if t.Completed {
+			c.done++
+		}
+	}
+	for i := range tasks {
+		if c := byParent[tasks[i].ID]; c != nil {
+			tasks[i].SubtaskTotal = c.total
+			tasks[i].SubtaskDone = c.done
+		}
+	}
 }
 
 // attachLists 为列表中的任务补上清单名。
@@ -693,7 +740,7 @@ func (s *TaskStore) Add(ctx context.Context, title string) (Task, error) {
 	return s.AddTask(ctx, TaskInput{Title: title})
 }
 
-// AddTask 新增一条任务（含可选的截止日期、优先级与备注）。
+// AddTask 新增一条任务（含可选的截止日期、优先级、备注与父任务）。
 func (s *TaskStore) AddTask(ctx context.Context, in TaskInput) (Task, error) {
 	in, err := in.validate()
 	if err != nil {
@@ -702,9 +749,17 @@ func (s *TaskStore) AddTask(ctx context.Context, in TaskInput) (Task, error) {
 	if err := s.requireList(ctx, in.ListID); err != nil {
 		return Task{}, err
 	}
-	res, err := s.db.Execute(ctx, `INSERT INTO tasks (title, due_on, priority, notes, list_id)
-		VALUES (?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, 0))`,
-		in.Title, in.DueOn, in.Priority, in.Notes, in.ListID)
+	if in.ParentID < 0 {
+		return Task{}, errors.New("父任务不存在")
+	}
+	if in.ParentID > 0 {
+		if _, err := s.get(ctx, in.ParentID); err != nil {
+			return Task{}, errors.New("父任务不存在")
+		}
+	}
+	res, err := s.db.Execute(ctx, `INSERT INTO tasks (title, due_on, priority, notes, list_id, parent_id)
+		VALUES (?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, 0), NULLIF(?, 0))`,
+		in.Title, in.DueOn, in.Priority, in.Notes, in.ListID, in.ParentID)
 	if err != nil {
 		return Task{}, fmt.Errorf("保存任务失败: %w", err)
 	}
@@ -755,13 +810,22 @@ func (s *TaskStore) Restore(ctx context.Context, t Task) (Task, error) {
 	if err := s.requireList(ctx, listID); err != nil {
 		listID = 0
 	}
+	// 父任务可能尚未恢复（或已被删除）：找不到时作为顶层任务恢复。
+	parentID := t.ParentID
+	if parentID == t.ID {
+		parentID = 0
+	} else if parentID != 0 {
+		if _, err := s.get(ctx, parentID); err != nil {
+			parentID = 0
+		}
+	}
 	completed := 0
 	if t.Completed {
 		completed = 1
 	}
-	_, err = s.db.Execute(ctx, `INSERT INTO tasks (id, title, completed, due_on, priority, notes, list_id, created_at, updated_at)
-		VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, 0), ?, ?)`,
-		t.ID, in.Title, completed, in.DueOn, in.Priority, in.Notes, listID, t.CreatedAt, t.UpdatedAt)
+	_, err = s.db.Execute(ctx, `INSERT INTO tasks (id, title, completed, due_on, priority, notes, list_id, parent_id, created_at, updated_at)
+		VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, 0), NULLIF(?, 0), ?, ?)`,
+		t.ID, in.Title, completed, in.DueOn, in.Priority, in.Notes, listID, parentID, t.CreatedAt, t.UpdatedAt)
 	if err != nil {
 		return Task{}, fmt.Errorf("恢复任务失败: %w", err)
 	}
@@ -804,11 +868,87 @@ func (s *TaskStore) SetCompleted(ctx context.Context, id int64, completed bool) 
 	return s.get(ctx, id)
 }
 
-// Remove 物理删除一条任务及其标签关联。
+// SetParent 调整任务的父子关系：parentID 为 0 时提升为顶层任务，
+// >0 时挂到目标父任务下（同时归入父任务的清单）。拒绝自引用与成环。
+func (s *TaskStore) SetParent(ctx context.Context, id, parentID int64) (Task, error) {
+	if _, err := s.get(ctx, id); err != nil {
+		return Task{}, err
+	}
+	if parentID < 0 {
+		return Task{}, errors.New("父任务不存在")
+	}
+	if parentID == id {
+		return Task{}, errors.New("不能将任务设为自己的子任务")
+	}
+	listID := int64(0)
+	if parentID > 0 {
+		parent, err := s.get(ctx, parentID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return Task{}, errors.New("父任务不存在")
+			}
+			return Task{}, err
+		}
+		// 目标父任务不能是当前任务的任何后代。
+		rows, err := s.db.Query(ctx, `WITH RECURSIVE sub(id) AS (
+				SELECT id FROM tasks WHERE id = ?
+				UNION
+				SELECT tasks.id FROM tasks JOIN sub ON tasks.parent_id = sub.id
+			)
+			SELECT id FROM sub WHERE id = ?`, id, parentID)
+		if err != nil {
+			return Task{}, fmt.Errorf("查询子任务失败: %w", err)
+		}
+		if len(rows.Values) > 0 {
+			return Task{}, errors.New("不能将任务移动到其子任务下")
+		}
+		listID = parent.ListID
+	}
+	var res sqlite.Result
+	var err error
+	if parentID > 0 {
+		res, err = s.db.Execute(ctx,
+			"UPDATE tasks SET parent_id = ?, list_id = NULLIF(?, 0) WHERE id = ?", parentID, listID, id)
+	} else {
+		res, err = s.db.Execute(ctx, "UPDATE tasks SET parent_id = NULL WHERE id = ?", id)
+	}
+	if err != nil {
+		return Task{}, fmt.Errorf("调整任务层级失败: %w", err)
+	}
+	if res.Changes == 0 {
+		return Task{}, ErrNotFound
+	}
+	return s.get(ctx, id)
+}
+
+// Remove 物理删除一条任务、它的全部子任务及其标签关联。
 func (s *TaskStore) Remove(ctx context.Context, id int64) error {
+	rows, err := s.db.Query(ctx, `WITH RECURSIVE sub(id) AS (
+			SELECT id FROM tasks WHERE id = ?
+			UNION ALL
+			SELECT tasks.id FROM tasks JOIN sub ON tasks.parent_id = sub.id
+		)
+		SELECT id FROM sub`, id)
+	if err != nil {
+		return fmt.Errorf("查询子任务失败: %w", err)
+	}
+	if len(rows.Values) == 0 {
+		return ErrNotFound
+	}
+	ids := make([]int64, 0, len(rows.Values))
+	for _, v := range rows.Values {
+		if len(v) >= 1 {
+			ids = append(ids, asInt64(v[0]))
+		}
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
 	results, err := s.db.Transaction(ctx, []sqlite.Statement{
-		{SQL: "DELETE FROM task_tags WHERE task_id = ?", Args: []any{id}},
-		{SQL: "DELETE FROM tasks WHERE id = ?", Args: []any{id}},
+		{SQL: "DELETE FROM task_tags WHERE task_id IN (" + placeholders + ")", Args: args},
+		{SQL: "DELETE FROM tasks WHERE id IN (" + placeholders + ")", Args: args},
 	})
 	if err != nil {
 		return fmt.Errorf("删除任务失败: %w", err)
@@ -820,18 +960,20 @@ func (s *TaskStore) Remove(ctx context.Context, id int64) error {
 }
 
 // ClearCompleted 清除所有已完成任务，返回清除数量。
+// 已完成父任务被清除时，它未完成的子任务会保留并提升为顶层任务。
 func (s *TaskStore) ClearCompleted(ctx context.Context) (int, error) {
 	results, err := s.db.Transaction(ctx, []sqlite.Statement{
+		{SQL: "UPDATE tasks SET parent_id = NULL WHERE completed = 0 AND parent_id IN (SELECT id FROM tasks WHERE completed = 1)"},
 		{SQL: "DELETE FROM task_tags WHERE task_id IN (SELECT id FROM tasks WHERE completed = 1)"},
 		{SQL: "DELETE FROM tasks WHERE completed = 1"},
 	})
 	if err != nil {
 		return 0, fmt.Errorf("清除已完成任务失败: %w", err)
 	}
-	if len(results) != 2 {
+	if len(results) != 3 {
 		return 0, fmt.Errorf("清除已完成任务失败: 结果异常")
 	}
-	return int(results[1].Changes), nil
+	return int(results[2].Changes), nil
 }
 
 // Stats 统计未完成与已完成数量。
@@ -991,12 +1133,24 @@ func (s *TaskStore) get(ctx context.Context, id int64) (Task, error) {
 			t.ListName = asString(lists.Values[0][0])
 		}
 	}
+	subs, err := s.db.Query(ctx, "SELECT completed FROM tasks WHERE parent_id = ?", id)
+	if err != nil {
+		return Task{}, fmt.Errorf("查询子任务失败: %w", err)
+	}
+	for _, v := range subs.Values {
+		if len(v) == 1 {
+			t.SubtaskTotal++
+			if asInt64(v[0]) == 1 {
+				t.SubtaskDone++
+			}
+		}
+	}
 	return t, nil
 }
 
 // taskFromRow 把一行查询结果转成 Task。
 func taskFromRow(v []any) (Task, error) {
-	if len(v) != 9 {
+	if len(v) != 10 {
 		return Task{}, fmt.Errorf("任务记录字段数异常: %d", len(v))
 	}
 	return Task{
@@ -1007,8 +1161,9 @@ func taskFromRow(v []any) (Task, error) {
 		Priority:  asString(v[4]),
 		Notes:     asString(v[5]),
 		ListID:    asInt64(v[6]),
-		CreatedAt: asString(v[7]),
-		UpdatedAt: asString(v[8]),
+		ParentID:  asInt64(v[7]),
+		CreatedAt: asString(v[8]),
+		UpdatedAt: asString(v[9]),
 	}, nil
 }
 

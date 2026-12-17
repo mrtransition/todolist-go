@@ -719,3 +719,182 @@ func (a *app) view2(t *testing.T) {
 	}
 	a.reload()
 }
+
+func TestSubtasksThroughView(t *testing.T) {
+	a := newTestApp(t)
+	a.view2(t)
+	tt := ui.NewTester(a.view, 480, 640)
+
+	if err := tt.Click("添加子任务：买牛奶"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Focus("子任务标题"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("挑品牌")
+	tt.Key(0, ui.KeyEnter)
+
+	if !tt.HasText("挑品牌") {
+		t.Errorf("子任务应显示在列表中, texts %q", tt.Texts())
+	}
+	if !tt.HasText("子任务 0/1") {
+		t.Errorf("父任务应显示子任务进度, texts %q", tt.Texts())
+	}
+	got, _ := a.store.List(context.Background(), FilterAll)
+	var parentID int64
+	for _, task := range got {
+		if task.Title == "买牛奶" {
+			parentID = task.ID
+		}
+	}
+	child, err := a.store.get(context.Background(), 3)
+	if err != nil || child.Title != "挑品牌" || child.ParentID != parentID {
+		t.Fatalf("子任务未正确入库: %+v, %v", child, err)
+	}
+
+	// 勾选子任务后，父任务的进度更新。
+	if err := tt.Click("切换完成状态：挑品牌"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("子任务 1/1") {
+		t.Errorf("子任务完成后进度应更新, texts %q", tt.Texts())
+	}
+
+	// 删除父任务会一并删除子任务；撤销后父子关系恢复。
+	if err := tt.Click("删除任务：买牛奶"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("删除"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := a.store.List(context.Background(), FilterAll); len(got) != 1 {
+		t.Fatalf("删除父任务应级联删除子任务, got %d", len(got))
+	}
+	if err := tt.Click("撤销"); err != nil {
+		t.Fatal(err)
+	}
+	restored, _ := a.store.List(context.Background(), FilterAll)
+	if len(restored) != 3 {
+		t.Fatalf("撤销后应恢复父子任务, got %d", len(restored))
+	}
+	for _, task := range restored {
+		if task.Title == "挑品牌" && task.ParentID != parentID {
+			t.Errorf("撤销后父子关系丢失: %+v", task)
+		}
+	}
+	if len(tt.Untracked()) > 0 {
+		t.Errorf("signals read once, outside any binding, at %v", tt.Untracked())
+	}
+}
+
+func TestDragTaskHierarchy(t *testing.T) {
+	a := newTestApp(t)
+	a.view2(t)
+	tt := ui.NewTester(a.view, 480, 640)
+
+	drag := func(from, to string) {
+		t.Helper()
+		f, ok := tt.Find(from)
+		if !ok {
+			t.Fatalf("找不到拖拽源 %q, texts %q", from, tt.Texts())
+		}
+		d, ok := tt.Find(to)
+		if !ok {
+			t.Fatalf("找不到落点 %q, texts %q", to, tt.Texts())
+		}
+		start, end := f.Center(), d.Center()
+		tt.Press(start, 0)
+		tt.MoveTo(ui.Point{X: start.X + 8, Y: start.Y + 8})
+		tt.MoveTo(end)
+		tt.Release(end)
+	}
+	byTitle := func() map[string]Task {
+		t.Helper()
+		list, err := a.store.List(context.Background(), FilterAll)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make(map[string]Task, len(list))
+		for _, task := range list {
+			out[task.Title] = task
+		}
+		return out
+	}
+
+	// 把「写周报」拖到「买牛奶」上，成为其子任务。
+	drag("写周报", "买牛奶")
+	tasks := byTitle()
+	if tasks["写周报"].ParentID != tasks["买牛奶"].ID {
+		t.Fatalf("拖拽后父子关系未建立: %+v", tasks)
+	}
+	if !tt.HasText("子任务 0/1") {
+		t.Errorf("父任务应显示子任务进度, texts %q", tt.Texts())
+	}
+
+	// 把父任务拖到自己的子任务上应被拒绝，关系保持不变。
+	drag("买牛奶", "写周报")
+	if !tt.HasText("不能将任务移动到其子任务下") {
+		t.Errorf("成环拖拽应提示错误, texts %q", tt.Texts())
+	}
+	if tasks := byTitle(); tasks["买牛奶"].ParentID != 0 || tasks["写周报"].ParentID != tasks["买牛奶"].ID {
+		t.Errorf("成环拖拽不应改变层级: %+v", tasks)
+	}
+
+	// 把子任务拖到主任务落点，提升为顶层任务。
+	drag("写周报", "设为主任务拖放区")
+	tasks = byTitle()
+	if tasks["写周报"].ParentID != 0 {
+		t.Fatalf("拖到落点后应提升为顶层任务: %+v", tasks["写周报"])
+	}
+	if tt.HasText("子任务 0/1") {
+		t.Errorf("提升后不应再显示子任务进度, texts %q", tt.Texts())
+	}
+	if len(tt.Untracked()) > 0 {
+		t.Errorf("signals read once, outside any binding, at %v", tt.Untracked())
+	}
+}
+
+func TestThemeSetting(t *testing.T) {
+	a := newTestApp(t)
+	tt := ui.NewTester(a.view, 480, 640)
+
+	if a.themeIdx.Peek() != 2 {
+		t.Fatalf("默认主题应为跟随系统, got %d", a.themeIdx.Peek())
+	}
+	if err := tt.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("暗色"); err != nil {
+		t.Fatal(err)
+	}
+	if a.themeIdx.Peek() != 1 || !a.ctx.Theme().Dark {
+		t.Errorf("切换到暗色失败: idx=%d dark=%v", a.themeIdx.Peek(), a.ctx.Theme().Dark)
+	}
+	if got, _ := a.store.Setting(context.Background(), settingTheme); got != "dark" {
+		t.Errorf("主题设置未持久化: %q", got)
+	}
+	if err := tt.Click("亮色"); err != nil {
+		t.Fatal(err)
+	}
+	if a.themeIdx.Peek() != 0 || a.ctx.Theme().Dark {
+		t.Errorf("切换到亮色失败: idx=%d dark=%v", a.themeIdx.Peek(), a.ctx.Theme().Dark)
+	}
+	if err := tt.Click("跟随系统"); err != nil {
+		t.Fatal(err)
+	}
+	if a.themeIdx.Peek() != 2 {
+		t.Errorf("切换到跟随系统失败: idx=%d", a.themeIdx.Peek())
+	}
+	if got, _ := a.store.Setting(context.Background(), settingTheme); got != "system" {
+		t.Errorf("跟随系统设置未持久化: %q", got)
+	}
+
+	// 重启后从数据库恢复主题选项。
+	if err := tt.Click("暗色"); err != nil {
+		t.Fatal(err)
+	}
+	a2 := newApp(a.store)
+	if a2.themeIdx.Peek() != 1 {
+		t.Errorf("主题未从数据库恢复: idx=%d", a2.themeIdx.Peek())
+	}
+}

@@ -734,3 +734,120 @@ func TestXSSAndSQLSafe(t *testing.T) {
 		t.Errorf("表未被破坏应有 1 条, got %d", len(got))
 	}
 }
+
+func TestSubtasksStore(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	parent, err := st.AddTask(ctx, TaskInput{Title: "主任务"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := st.AddTask(ctx, TaskInput{Title: "子任务", ParentID: parent.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.ParentID != parent.ID {
+		t.Fatalf("子任务父 ID = %d, want %d", child.ParentID, parent.ID)
+	}
+	if _, err := st.AddTask(ctx, TaskInput{Title: "孤儿", ParentID: 9999}); err == nil {
+		t.Error("不存在的父任务应被拒绝")
+	}
+	list, _ := st.List(ctx, FilterAll)
+	for _, task := range list {
+		if task.ID == parent.ID && (task.SubtaskTotal != 1 || task.SubtaskDone != 0) {
+			t.Errorf("父任务子任务计数 = %d/%d, want 0/1", task.SubtaskDone, task.SubtaskTotal)
+		}
+	}
+	if _, err := st.SetCompleted(ctx, child.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	list, _ = st.List(ctx, FilterAll)
+	for _, task := range list {
+		if task.ID == parent.ID && (task.SubtaskTotal != 1 || task.SubtaskDone != 1) {
+			t.Errorf("父任务子任务计数 = %d/%d, want 1/1", task.SubtaskDone, task.SubtaskTotal)
+		}
+	}
+
+	// 删除父任务级联子任务。
+	if err := st.Remove(ctx, parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.List(ctx, FilterAll); len(got) != 0 {
+		t.Errorf("级联删除后应无任务, got %d", len(got))
+	}
+
+	// 清除已完成父任务时，未完成子任务保留为顶层任务。
+	p2, _ := st.AddTask(ctx, TaskInput{Title: "已完成父任务"})
+	c2, _ := st.AddTask(ctx, TaskInput{Title: "未完成子任务", ParentID: p2.ID})
+	if _, err := st.SetCompleted(ctx, p2.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := st.ClearCompleted(ctx); err != nil || n != 1 {
+		t.Fatalf("ClearCompleted = %d, %v; want 1", n, err)
+	}
+	kept, err := st.get(ctx, c2.ID)
+	if err != nil || kept.ParentID != 0 {
+		t.Errorf("未完成子任务应提升为顶层: %+v, %v", kept, err)
+	}
+}
+
+func TestSetParentStore(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	work, err := st.CreateList(ctx, "工作")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := st.AddTask(ctx, TaskInput{Title: "主任务", ListID: work.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := st.AddTask(ctx, TaskInput{Title: "待移动任务"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved, err := st.SetParent(ctx, child.ID, parent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if moved.ParentID != parent.ID || moved.ListID != work.ID {
+		t.Fatalf("移动后父 ID=%d 清单=%d, want %d/%d", moved.ParentID, moved.ListID, parent.ID, work.ID)
+	}
+	grand, err := st.AddTask(ctx, TaskInput{Title: "孙任务", ParentID: child.ID, ListID: work.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 不能挂到自己的后代下，也不能成为自己的子任务。
+	if _, err := st.SetParent(ctx, parent.ID, grand.ID); err == nil {
+		t.Error("移动到孙任务下应被拒绝")
+	}
+	if _, err := st.SetParent(ctx, parent.ID, child.ID); err == nil {
+		t.Error("移动到子任务下应被拒绝")
+	}
+	if _, err := st.SetParent(ctx, parent.ID, parent.ID); err == nil {
+		t.Error("设为自己的子任务应被拒绝")
+	}
+	if _, err := st.SetParent(ctx, child.ID, 9999); err == nil {
+		t.Error("不存在的父任务应被拒绝")
+	}
+	if _, err := st.SetParent(ctx, 9999, parent.ID); err == nil {
+		t.Error("不存在的任务应被拒绝")
+	}
+	still, err := st.get(ctx, parent.ID)
+	if err != nil || still.ParentID != 0 {
+		t.Errorf("被拒绝的移动不应改变任务: %+v, %v", still, err)
+	}
+	// 提升为顶层任务后保留当前清单，孙任务仍挂在原任务下。
+	promoted, err := st.SetParent(ctx, child.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if promoted.ParentID != 0 || promoted.ListID != work.ID {
+		t.Errorf("提升后父 ID=%d 清单=%d, want 0/%d", promoted.ParentID, promoted.ListID, work.ID)
+	}
+	g, err := st.get(ctx, grand.ID)
+	if err != nil || g.ParentID != child.ID {
+		t.Errorf("孙任务应继续挂在原父任务下: %+v, %v", g, err)
+	}
+}

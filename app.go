@@ -29,6 +29,12 @@ var sortLabels = []string{"按创建时间", "按更新时间"}
 // 优先级选项，顺序与优先级标签一致。
 var priorityLabels = []string{"无", "高", "中", "低"}
 
+// 主题选项：显示文案与持久化取值一一对应。
+var (
+	themeLabels = []string{"亮色", "暗色", "跟随系统"}
+	themeValues = []string{"light", "dark", "system"}
+)
+
 // 分组标题。
 const (
 	headerOverdue = "逾期"
@@ -37,11 +43,15 @@ const (
 	headerNone    = "无日期"
 )
 
-// listItem 是列表中的一行：任务，或分组标题（Header 非空）。
+// listItem 是列表中的一行：任务（含层级深度），或分组标题（Header 非空）。
 type listItem struct {
 	Task   Task
 	Header string
+	Depth  int
 }
+
+// taskDragID 是拖拽任务行时携带的任务 ID（与普通 int64 落点区分）。
+type taskDragID int64
 
 // listOptions 决定任务如何筛选、搜索、排序与分组。
 type listOptions struct {
@@ -120,12 +130,26 @@ type app struct {
 	// 日常区与维护区的分离：高级新增字段折叠，范围/排序/清单管理放进「管理」弹窗。
 	showFields *ui.Signal[bool] // 是否展开新增任务的高级字段
 	manage     *ui.Signal[bool] // 管理弹窗
+
+	// 子任务：在某个父任务行下展开输入框。
+	addingSub *ui.Signal[int64] // 正在添加子任务的父任务 ID（-1 表示无）
+	subDraft  *ui.Signal[string]
+	subError  *ui.Signal[string]
+
+	// 拖拽调整层级：正在拖的任务、悬停的目标行，以及主任务落点高亮。
+	dragging   *ui.Signal[int64] // 正在拖拽的任务 ID（-1 表示无）
+	dropTarget *ui.Signal[int64] // 悬停的任务行 ID（-1 表示无）
+	dropMain   *ui.Signal[bool]  // 是否悬停在「设为主任务」落点上
+
+	// 外观主题：亮色 / 暗色 / 跟随系统。
+	themeIdx *ui.Signal[int]
 }
 
 // 设置项键名与默认值。
 const (
 	settingCloseToTray    = "close_to_tray"
 	settingMinimizeToTray = "minimize_to_tray"
+	settingTheme          = "theme"
 
 	defaultCloseToTray    = true  // 关闭窗口默认隐藏到托盘
 	defaultMinimizeToTray = false // 最小化默认仍进任务栏
@@ -178,6 +202,13 @@ func newApp(store *TaskStore) *app {
 		minimizeToTray: ui.NewSignal(settingBool(store, settingMinimizeToTray, defaultMinimizeToTray)),
 		showFields:     ui.NewSignal(false),
 		manage:         ui.NewSignal(false),
+		addingSub:      ui.NewSignal[int64](-1),
+		subDraft:       ui.NewSignal(""),
+		subError:       ui.NewSignal(""),
+		dragging:       ui.NewSignal[int64](-1),
+		dropTarget:     ui.NewSignal[int64](-1),
+		dropMain:       ui.NewSignal(false),
+		themeIdx:       ui.NewSignal(themeIndex(settingString(store, settingTheme, "system"))),
 	}
 	if tags, err := store.Tags(context.Background()); err == nil {
 		a.knownTags.Set(tags)
@@ -234,7 +265,7 @@ func itemsEqual(x, y []listItem) bool {
 	}
 	for i := range x {
 		a, b := x[i], y[i]
-		if a.Header != b.Header ||
+		if a.Header != b.Header || a.Depth != b.Depth ||
 			a.Task.ID != b.Task.ID ||
 			a.Task.Title != b.Task.Title ||
 			a.Task.Completed != b.Task.Completed ||
@@ -243,6 +274,9 @@ func itemsEqual(x, y []listItem) bool {
 			a.Task.Notes != b.Task.Notes ||
 			a.Task.ListID != b.Task.ListID ||
 			a.Task.ListName != b.Task.ListName ||
+			a.Task.ParentID != b.Task.ParentID ||
+			a.Task.SubtaskTotal != b.Task.SubtaskTotal ||
+			a.Task.SubtaskDone != b.Task.SubtaskDone ||
 			a.Task.CreatedAt != b.Task.CreatedAt ||
 			a.Task.UpdatedAt != b.Task.UpdatedAt ||
 			!slices.Equal(a.Task.Tags, b.Task.Tags) {
@@ -256,10 +290,32 @@ func itemsEqual(x, y []listItem) bool {
 //
 // 分组顺序：逾期、今天、之后、无日期。今日视图只显示逾期、今天与无日期，
 // 让没有截止日期的旧任务依旧可见；之后的任务切到“所有日期”查看。
+// 子任务跟随父任务显示在同一分组内，并按层级缩进。
 func buildList(tasks []Task, o listOptions) []listItem {
-	var kept []Task
 	q := strings.ToLower(strings.TrimSpace(o.Search))
+	byID := make(map[int64]Task, len(tasks))
 	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	children := make(map[int64][]Task)
+	for _, t := range tasks {
+		if t.ParentID == 0 || t.ParentID == t.ID {
+			continue
+		}
+		if _, ok := byID[t.ParentID]; ok {
+			children[t.ParentID] = append(children[t.ParentID], t)
+		}
+	}
+	for id := range children {
+		sortTasks(children[id], o.SortMode)
+	}
+	var kept []Task
+	for _, t := range tasks {
+		if t.ParentID != 0 && t.ParentID != t.ID {
+			if _, ok := byID[t.ParentID]; ok {
+				continue // 子任务不是独立的顶层行，随父任务展示。
+			}
+		}
 		if o.Filter == FilterActive && t.Completed {
 			continue
 		}
@@ -272,7 +328,7 @@ func buildList(tasks []Task, o listOptions) []listItem {
 		if o.List != nil && t.ListID != *o.List {
 			continue
 		}
-		if q != "" && !matchesTask(t, q) {
+		if q != "" && !matchesTask(t, q) && !subtreeMatches(t.ID, q, children, map[int64]bool{}) {
 			continue
 		}
 		bucket := dueBucket(t.DueOn, o.Today)
@@ -304,11 +360,38 @@ func buildList(tasks []Task, o listOptions) []listItem {
 			Header: fmt.Sprintf("%s · %d", labels[b], len(group)),
 			Task:   Task{ID: -int64(b) - 1}, // 负数 ID 作为稳定的分组标题键。
 		})
+		var walk func(t Task, depth int)
+		walk = func(t Task, depth int) {
+			out = append(out, listItem{Task: t, Depth: depth})
+			for _, c := range children[t.ID] {
+				if o.Filter == FilterActive && c.Completed {
+					continue
+				}
+				if o.Filter == FilterCompleted && !c.Completed {
+					continue
+				}
+				walk(c, depth+1)
+			}
+		}
 		for _, t := range group {
-			out = append(out, listItem{Task: t})
+			walk(t, 0)
 		}
 	}
 	return out
+}
+
+// subtreeMatches 报告以 id 为根的子树中是否有标题或标签匹配 q 的任务。
+func subtreeMatches(id int64, q string, children map[int64][]Task, seen map[int64]bool) bool {
+	if seen[id] {
+		return false
+	}
+	seen[id] = true
+	for _, c := range children[id] {
+		if matchesTask(c, q) || subtreeMatches(c.ID, q, children, seen) {
+			return true
+		}
+	}
+	return false
 }
 
 // matchesTask 报告标题或标签是否包含小写化的查询词 q。
@@ -455,6 +538,11 @@ func (a *app) listNameByID(id int64) string {
 // view 组装主窗口界面，运行一次。
 func (a *app) view() {
 	a.ctx = ui.Current()
+	a.applyTheme(a.themeIdx.Peek())
+	ui.Watch(func() int { return a.themeIdx.Get() }, func(idx, _ int) {
+		a.applyTheme(idx)
+		a.saveStringSetting(settingTheme, themeValues[idx])
+	})
 
 	// 查看某个清单时，新任务默认加入该清单；仍可在新增区改选。
 	ui.Watch(func() string { return a.listFilter.Get() }, func(name, _ string) {
@@ -604,12 +692,21 @@ func (a *app) view() {
 		ui.AlertButton{Label: "取消", OnClick: func() { a.askDeleteList.Set(false) }},
 		ui.AlertButton{Label: "删除", Destructive: true, OnClick: a.confirmDeleteList},
 	)
-	// 设置：窗口关闭 / 最小化时是否隐藏到托盘。
+	// 设置：外观主题、窗口关闭 / 最小化时是否隐藏到托盘。
 	ui.Dialog(a.askSettings, func(panel ui.Element) {
 		ui.Text("设置").Style(s.FontSize(18), s.FontWeight(s.Bold))
-		ui.Text("窗口与托盘").Style(muted)
+		ui.Text("外观、窗口与托盘").Style(muted)
 		ui.Divider()
 		ui.Column().Style(s.Gap(16)).Children(func() {
+			ui.Column().Style(s.Gap(6)).Children(func() {
+				ui.Text("主题").Style(settingHint)
+				ui.Segmented(a.themeIdx, themeLabels...).
+					FillEqually().
+					Label("主题")
+				ui.Text("选择亮色、暗色，或跟随系统外观自动切换。").
+					Style(settingHint)
+			})
+			ui.Divider()
 			ui.Column().Style(s.Gap(4)).Children(func() {
 				ui.Switch(a.closeToTray, "关闭窗口时隐藏到托盘").
 					OnChange(func() {
@@ -781,6 +878,29 @@ func (a *app) listArea() {
 		})
 	})
 
+	ui.Row().
+		Style(s.Of(mainDropZone, s.When(func() bool {
+			return a.dragging.Get() >= 0 && a.dropMain.Get()
+		}, s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent)))).
+		Label("设为主任务拖放区").
+		OnDragOver(func(_ taskDragID, over bool) {
+			if a.dropMain.Peek() != over {
+				a.dropMain.Set(over)
+			}
+		}).
+		OnDrop(func(src taskDragID, _ ui.Point) {
+			a.clearDrag()
+			a.moveTaskParent(int64(src), 0)
+		}).
+		Children(func() {
+			ui.Text(func() string {
+				if a.dragging.Get() >= 0 {
+					return "松开鼠标：将任务设为主任务"
+				}
+				return "拖动任务可调整层级：拖到其他任务上设为子任务，拖到此处设为主任务"
+			}).Style(mainDropText)
+		})
+
 	ui.Column().Style(listCard).Children(func() {
 		ui.Show(func() bool { return len(a.shown.Get()) == 0 }, func() {
 			ui.Column().Style(emptyWrap).Children(func() {
@@ -899,65 +1019,144 @@ func (a *app) taskRow(it listItem, _ ui.ListRow) {
 			})
 		})
 	}, func() {
-		// 普通行：勾选框 + 标题/备注/元信息 + 行内操作。
-		ui.Row().Style(taskRowStyle).Children(func() {
-			done := ui.NewSignal(t.Completed)
-			ui.Checkbox(done, "").Label("切换完成状态：" + t.Title).OnChange(func() {
-				a.setCompleted(t.ID, done.Get(), func() { done.Set(t.Completed) })
-			})
-			ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-				ui.Text(t.Title).
-					Label("任务标题").
-					Style(s.Width(s.Fill), s.NoWrap(true), s.MaxLines(1),
-						s.When(func() bool { return t.Completed },
-							s.Strikethrough(true), s.TextColor(s.Palette.TextMuted)))
-				if t.Notes != "" {
-					ui.Text(t.Notes).
-						Style(noteText)
-				}
-				if t.DueOn != "" || t.Priority != "" {
-					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-						if t.DueOn != "" {
-							ui.Text(dueText(t.DueOn, today)).Style(dueStyle(t.DueOn, today))
+		// 普通行：勾选框 + 标题/备注/元信息 + 行内操作；子任务可展开输入框。
+		rowStyle := taskRowStyle
+		if it.Depth > 0 {
+			rowStyle = s.Of(taskRowStyle, s.PaddingLeft(34))
+		}
+		rowStyle = s.Of(rowStyle, s.When(func() bool {
+			return a.dragging.Get() >= 0 && a.dropTarget.Get() == t.ID
+		}, s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent)))
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			ui.Row().
+				Style(rowStyle).
+				Drag(taskDragID(t.ID)).
+				OnDragging(func(on bool) {
+					if on {
+						a.dropTarget.Set(-1)
+						a.dropMain.Set(false)
+						a.dragging.Set(t.ID)
+					} else if a.dragging.Peek() == t.ID {
+						a.clearDrag()
+					}
+				}).
+				OnDragOver(func(_ taskDragID, over bool) {
+					a.setDropTarget(t.ID, over)
+				}).
+				OnDrop(func(src taskDragID, _ ui.Point) {
+					a.clearDrag()
+					a.moveTaskParent(int64(src), t.ID)
+				}).
+				Children(func() {
+					done := ui.NewSignal(t.Completed)
+					ui.Checkbox(done, "").Label("切换完成状态：" + t.Title).OnChange(func() {
+						a.setCompleted(t.ID, done.Get(), func() { done.Set(t.Completed) })
+					})
+					ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+						ui.Text(t.Title).
+							Label("任务标题").
+							Style(s.Width(s.Fill), s.NoWrap(true), s.MaxLines(1),
+								s.When(func() bool { return t.Completed },
+									s.Strikethrough(true), s.TextColor(s.Palette.TextMuted)))
+						if t.Notes != "" {
+							ui.Text(t.Notes).
+								Style(noteText)
 						}
-						if t.Priority != "" {
-							ui.Text(priorityText(t.Priority)).Style(priorityStyle(t.Priority))
+						if t.DueOn != "" || t.Priority != "" || t.SubtaskTotal > 0 {
+							ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+								if t.DueOn != "" {
+									ui.Text(dueText(t.DueOn, today)).Style(dueStyle(t.DueOn, today))
+								}
+								if t.Priority != "" {
+									ui.Text(priorityText(t.Priority)).Style(priorityStyle(t.Priority))
+								}
+								if t.SubtaskTotal > 0 {
+									ui.Text(fmt.Sprintf("子任务 %d/%d", t.SubtaskDone, t.SubtaskTotal)).
+										Style(s.Of(s.FontSize(11), s.TextColor(s.Palette.TextMuted)))
+								}
+							})
+						}
+						if len(t.Tags) > 0 {
+							ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+								for _, tag := range t.Tags {
+									ui.Text("#" + tag).
+										Label("按标签筛选：" + tag).
+										Style(tagChip).
+										OnClick(func() { a.tagFilter.Set(tag) })
+								}
+							})
+						}
+						if t.ListName != "" {
+							ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+								ui.Text("清单 · " + t.ListName).
+									Label("查看清单：" + t.ListName).
+									Style(listChip).
+									OnClick(func() { a.listFilter.Set(t.ListName) })
+							})
 						}
 					})
-				}
-				if len(t.Tags) > 0 {
-					ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
-						for _, tag := range t.Tags {
-							ui.Text("#" + tag).
-								Label("按标签筛选：" + tag).
-								Style(tagChip).
-								OnClick(func() { a.tagFilter.Set(tag) })
+					ui.Row().Style(s.Gap(2), s.NoShrink(true), s.Align(s.Center)).Children(func() {
+						if it.Depth == 0 {
+							ui.Button("子任务").
+								Style(editAction).
+								Label("添加子任务：" + t.Title).
+								OnClick(func() {
+									if a.addingSub.Peek() == t.ID {
+										a.addingSub.Set(-1)
+									} else {
+										a.addingSub.Set(t.ID)
+									}
+									a.subDraft.Set("")
+									a.subError.Set("")
+								})
 						}
+						ui.Button("编辑").
+							Style(editAction).
+							Label("编辑任务：" + t.Title).
+							OnClick(func() { a.startEdit(t) })
+						ui.Button("删除").
+							Style(deleteAction).
+							Label("删除任务：" + t.Title).
+							OnClick(func() {
+								a.deleteID.Set(t.ID)
+								a.askDelete.Set(false)
+								a.askDelete.Set(true)
+							})
 					})
-				}
-				if t.ListName != "" {
-					ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-						ui.Text("清单 · " + t.ListName).
-							Label("查看清单：" + t.ListName).
-							Style(listChip).
-							OnClick(func() { a.listFilter.Set(t.ListName) })
-					})
-				}
+				})
+			ui.Show(func() bool { return a.addingSub.Get() == t.ID }, func() {
+				a.subtaskForm(t)
 			})
-			ui.Row().Style(s.Gap(2), s.NoShrink(true), s.Align(s.Center)).Children(func() {
-				ui.Button("编辑").
-					Style(editAction).
-					Label("编辑任务：" + t.Title).
-					OnClick(func() { a.startEdit(t) })
-				ui.Button("删除").
-					Style(deleteAction).
-					Label("删除任务：" + t.Title).
-					OnClick(func() {
-						a.deleteID.Set(t.ID)
-						a.askDelete.Set(false)
-						a.askDelete.Set(true)
-					})
-			})
+		})
+	})
+}
+
+// subtaskForm 渲染父任务行下的子任务输入区。
+func (a *app) subtaskForm(parent Task) {
+	cancel := func() {
+		a.addingSub.Set(-1)
+		a.subError.Set("")
+	}
+	submit := func() { a.addSubtask(parent.ID, parent.ListID) }
+	ui.Column().Style(subtaskFormStyle).Children(func() {
+		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.TextInput(a.subDraft).
+				Placeholder("子任务标题").
+				OnSubmit(submit).
+				OnTextKey(func(k ui.TextKey) bool {
+					if k.Key == ui.KeyEscape {
+						cancel()
+						return true
+					}
+					return false
+				}).
+				Label("子任务标题").
+				Style(s.Grow(1), s.MinHeight(32))
+			ui.PrimaryButton("添加子任务").OnClick(submit)
+			ui.Button("取消").Style(footerButton).OnClick(cancel)
+		})
+		ui.Show(func() bool { return a.subError.Get() != "" }, func() {
+			ui.Text(func() string { return a.subError.Get() }).Style(dangerText)
 		})
 	})
 }
@@ -994,6 +1193,70 @@ func (a *app) addTask() {
 		a.scope.Set(1)
 	}
 	a.reload()
+}
+
+// addSubtask 在父任务下新增子任务，继承父任务的清单。
+func (a *app) addSubtask(parentID, listID int64) {
+	_, err := a.store.AddTask(context.Background(), TaskInput{
+		Title:    a.subDraft.Get(),
+		ListID:   listID,
+		ParentID: parentID,
+	})
+	if err != nil {
+		a.subError.Set(err.Error())
+		return
+	}
+	a.subDraft.Set("")
+	a.subError.Set("")
+	if filters[a.filter.Peek()] == FilterCompleted {
+		a.filter.Set(0)
+	}
+	a.reload()
+}
+
+// clearDrag 结束拖拽并复位所有拖拽高亮状态。
+func (a *app) clearDrag() {
+	if a.dragging.Peek() != -1 {
+		a.dragging.Set(-1)
+	}
+	if a.dropTarget.Peek() != -1 {
+		a.dropTarget.Set(-1)
+	}
+	if a.dropMain.Peek() {
+		a.dropMain.Set(false)
+	}
+}
+
+// setDropTarget 记录悬停的任务行，用于高亮落点。
+func (a *app) setDropTarget(id int64, over bool) {
+	if over {
+		if a.dropTarget.Peek() != id {
+			a.dropTarget.Set(id)
+		}
+	} else if a.dropTarget.Peek() == id {
+		a.dropTarget.Set(-1)
+	}
+}
+
+// moveTaskParent 把任务拖到目标父任务下（parentID 为 0 表示设为顶层任务）。
+func (a *app) moveTaskParent(id, parentID int64) {
+	if id == parentID {
+		return
+	}
+	task, _, ok := a.findTask(id)
+	if !ok || task.ParentID == parentID {
+		return
+	}
+	if _, err := a.store.SetParent(context.Background(), id, parentID); err != nil {
+		a.toastErr(err)
+		return
+	}
+	a.reload()
+	if parentID == 0 {
+		a.toast("已设为主任务")
+	} else {
+		a.toast("已设为子任务")
+	}
 }
 
 // startEdit 进入行内编辑，预填全部字段。
@@ -1060,7 +1323,8 @@ func (a *app) confirmDelete() {
 	if a.editing.Get() == id {
 		a.editing.Set(-1)
 	}
-	removed, _, ok := a.findTask(id)
+	removed := a.taskSubtree(id)
+	root, _, ok := a.findTask(id)
 	if err := a.store.Remove(context.Background(), id); err != nil {
 		a.toastErr(err)
 		return
@@ -1070,10 +1334,16 @@ func (a *app) confirmDelete() {
 		a.toast("任务已删除")
 		return
 	}
-	a.ctx.ToastAction(fmt.Sprintf("已删除「%s」", removed.Title), "撤销", func() {
-		if _, err := a.store.Restore(context.Background(), removed); err != nil {
-			a.toastErr(err)
-			return
+	msg := fmt.Sprintf("已删除「%s」", root.Title)
+	if len(removed) > 1 {
+		msg = fmt.Sprintf("已删除「%s」及 %d 个子任务", root.Title, len(removed)-1)
+	}
+	a.ctx.ToastAction(msg, "撤销", func() {
+		for _, t := range sortParentFirst(removed) {
+			if _, err := a.store.Restore(context.Background(), t); err != nil {
+				a.toastErr(err)
+				return
+			}
 		}
 		a.reload()
 		a.toast("已恢复任务")
@@ -1105,7 +1375,7 @@ func (a *app) confirmClear() {
 		return
 	}
 	a.ctx.ToastAction(fmt.Sprintf("已清除 %d 项已完成任务", n), "撤销", func() {
-		for _, t := range removed {
+		for _, t := range sortParentFirst(removed) {
 			if _, err := a.store.Restore(context.Background(), t); err != nil {
 				a.toastErr(err)
 				return
@@ -1195,6 +1465,112 @@ func (a *app) emptyHint() string {
 		return "完成的任务会出现在这里"
 	default:
 		return "在上方输入框添加你的第一项任务"
+	}
+}
+
+// taskSubtree 返回以 id 为根的任务及其全部后代（父在前）。
+func (a *app) taskSubtree(id int64) []Task {
+	all := a.all.Peek()
+	children := make(map[int64][]Task)
+	var root Task
+	found := false
+	for _, t := range all {
+		if t.ID == id {
+			root, found = t, true
+		}
+		if t.ParentID != 0 {
+			children[t.ParentID] = append(children[t.ParentID], t)
+		}
+	}
+	if !found {
+		return nil
+	}
+	var out []Task
+	seen := map[int64]bool{}
+	var walk func(Task)
+	walk = func(t Task) {
+		if seen[t.ID] {
+			return
+		}
+		seen[t.ID] = true
+		out = append(out, t)
+		for _, c := range children[t.ID] {
+			walk(c)
+		}
+	}
+	walk(root)
+	return out
+}
+
+// sortParentFirst 按父子层级排序，保证恢复时父任务先于子任务入库。
+func sortParentFirst(tasks []Task) []Task {
+	byID := make(map[int64]Task, len(tasks))
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	depth := func(t Task) int {
+		d, seen := 0, map[int64]bool{}
+		for t.ParentID != 0 {
+			if seen[t.ID] {
+				break
+			}
+			seen[t.ID] = true
+			p, ok := byID[t.ParentID]
+			if !ok {
+				break
+			}
+			t = p
+			d++
+		}
+		return d
+	}
+	out := slices.Clone(tasks)
+	slices.SortStableFunc(out, func(x, y Task) int { return depth(x) - depth(y) })
+	return out
+}
+
+// applyTheme 把主题选项应用到当前窗口；idx 越界时按跟随系统处理。
+func (a *app) applyTheme(idx int) {
+	if a.ctx == nil {
+		return
+	}
+	if idx < 0 || idx >= len(themeValues) {
+		a.ctx.SetTheme(nil)
+		return
+	}
+	switch themeValues[idx] {
+	case "light":
+		a.ctx.SetTheme(ui.LightTheme())
+	case "dark":
+		a.ctx.SetTheme(ui.DarkTheme())
+	default:
+		a.ctx.SetTheme(nil) // 跟随系统外观。
+	}
+}
+
+// themeIndex 把持久化的主题值转成选项索引。
+func themeIndex(value string) int {
+	for i, v := range themeValues {
+		if v == value {
+			return i
+		}
+	}
+	return len(themeValues) - 1 // 默认跟随系统。
+}
+
+// settingString 读取字符串设置；未设置或读取失败时返回 def。
+func settingString(store *TaskStore, key, def string) string {
+	v, err := store.Setting(context.Background(), key)
+	if err != nil || v == "" {
+		return def
+	}
+	return v
+}
+
+// saveStringSetting 持久化字符串设置；失败时提示。
+func (a *app) saveStringSetting(key, value string) {
+	if err := a.store.SetSetting(context.Background(), key, value); err != nil {
+		a.toastErr(err)
 	}
 }
 
@@ -1365,6 +1741,12 @@ var (
 		s.Grow(1), s.Background(s.Palette.Surface), s.BorderWidth(1),
 		s.BorderColor(s.Palette.Border), s.Radius(10), s.Overflow(s.Clip),
 	)
+	// 主任务落点：拖到此处把任务提升为顶层任务。
+	mainDropZone = s.Of(
+		s.Width(s.Fill), s.Padding(6, 12), s.Background(s.Palette.Surface),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(8),
+	)
+	mainDropText = s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 
 	// 空态在卡片内垂直居中，标题与提示分两级。
 	emptyWrap      = s.Of(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(6), s.Padding(24))
@@ -1386,6 +1768,10 @@ var (
 	)
 	editRow = s.Of(
 		s.Width(s.Fill), s.Padding(10, 14), s.Gap(6),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
+	)
+	subtaskFormStyle = s.Of(
+		s.Width(s.Fill), s.Padding(8, 14, 8, 34), s.Gap(6),
 		s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border),
 	)
 	noteText = s.Of(

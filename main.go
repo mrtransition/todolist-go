@@ -106,7 +106,7 @@ func (a *app) openWindow() {
 	})
 }
 
-// menu 应用菜单：文件（备份、打开数据目录、退出）、编辑、查看、窗口。
+// menu 应用菜单：仅保留与功能相关的文件菜单（设置、备份、数据目录、托盘、退出）。
 func (a *app) menu() *mygo.Menu {
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "文件", Submenu: []*mygo.MenuItem{
@@ -126,9 +126,6 @@ func (a *app) menu() *mygo.Menu {
 			}},
 			{Role: mygo.RoleQuit},
 		}},
-		{Role: mygo.RoleEditMenu},
-		{Role: mygo.RoleViewMenu},
-		{Role: mygo.RoleWindowMenu},
 	})
 }
 
